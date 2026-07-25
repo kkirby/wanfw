@@ -30,6 +30,7 @@ import {
 } from "./reconciler/index.js";
 import { buildRealDockerClient } from "./execute/index.js";
 import { currentCertPaths, listCerts, readRenewalState, writeRenewalState } from "./certs/store.js";
+import { writePluginStatus } from "./status/plugin-status.js";
 
 const log = createLogger("orchestrator");
 const paths = resolvePaths();
@@ -172,6 +173,7 @@ const statusServer: Server = listenOnUnixSocket(
     dockerSocketPath: paths.dockerSocketPath ?? "/var/run/docker.sock",
     probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
     onNudge: () => void reconcileEngine.trigger("nudge"),
+    onCertForceRetry: () => void reconcileEngine.trigger("cert-force-retry"),
   }),
   paths.statusSocketPath,
   0o660,
@@ -218,6 +220,7 @@ const hostApiDispatch = buildHostApiDispatcher({
   pluginInvoker,
   onCertChange: () => void reconcileEngine.trigger("cert-store"),
   probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
+  writePluginStatus: (doc) => writePluginStatus(paths.statusDir, doc),
 });
 const pluginServer = listenPluginSocket(
   paths.pluginSocketPath,

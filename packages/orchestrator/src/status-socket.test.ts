@@ -62,11 +62,16 @@ describe("status socket route allowlist (invariant #4 enforcement -- keep this g
     expect(actual.length).toBe(expected.length);
   });
 
-  it("contains no mutating verbs beyond the explicitly allowed POST /validate and POST /nudge", () => {
+  it("contains no mutating verbs beyond the explicitly allowed POST /validate, POST /nudge, and POST /certs/:name/force-retry", () => {
     const mutatingLike = STATUS_SOCKET_ROUTE_ALLOWLIST.filter(
       (r) => r.method === "PUT" || r.method === "DELETE" || r.method === "PATCH",
     );
     expect(mutatingLike).toEqual([]);
+    // Deliberately stronger than the PUT/DELETE/PATCH filter above: the POST
+    // set itself is pinned, so a new POST route cannot slip in silently --
+    // adding one requires amending this list on purpose (docs/t6-decisions.md).
+    const posts = STATUS_SOCKET_ROUTE_ALLOWLIST.filter((r) => r.method === "POST").map((r) => r.path).sort();
+    expect(posts).toEqual(["/certs/:name/force-retry", "/nudge", "/validate"]);
   });
 });
 
@@ -183,6 +188,46 @@ describe("status socket handlers (live HTTP over a real Unix socket)", () => {
     expect(services.map((s) => s.serviceId).sort()).toEqual(["jellyfin", "kavita"]);
   });
 
+  it("GET /status/plugins returns an empty list before any plugin has reported status", async () => {
+    const { socketPath } = await boot();
+    const res = await requestOverSocket(socketPath, "GET", "/status/plugins");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ plugins: [] });
+  });
+
+  it("GET /status/plugins lists every stored status.report doc (tier1's plugins-page read path)", async () => {
+    const { socketPath, statusDir } = await boot();
+    await mkdir(join(statusDir, "plugins"), { recursive: true });
+    await writeFile(
+      join(statusDir, "plugins", "cert-letsencrypt-dns01.json"),
+      JSON.stringify({ pluginId: "cert-letsencrypt-dns01", receivedAt: "2026-07-25T00:00:00.000Z", status: { type: "cert-issuer", phase: "working", currentStep: "dns-propagation" } }),
+    );
+    await writeFile(
+      join(statusDir, "plugins", "deploy-docker.json"),
+      JSON.stringify({ pluginId: "deploy-docker", receivedAt: "2026-07-25T00:00:00.000Z", status: { type: "deploy", phase: "ok" } }),
+    );
+
+    const res = await requestOverSocket(socketPath, "GET", "/status/plugins");
+    expect(res.status).toBe(200);
+    const plugins = (res.body as { plugins: Array<{ pluginId: string }> }).plugins;
+    expect(plugins.map((p) => p.pluginId)).toEqual(["cert-letsencrypt-dns01", "deploy-docker"]);
+  });
+
+  it("GET /status/plugins/:id returns 404 for a plugin that never reported, 200 with the doc otherwise", async () => {
+    const { socketPath, statusDir } = await boot();
+    const missing = await requestOverSocket(socketPath, "GET", "/status/plugins/nope");
+    expect(missing.status).toBe(404);
+
+    await mkdir(join(statusDir, "plugins"), { recursive: true });
+    await writeFile(
+      join(statusDir, "plugins", "cert-letsencrypt-dns01.json"),
+      JSON.stringify({ pluginId: "cert-letsencrypt-dns01", receivedAt: "2026-07-25T00:00:00.000Z", status: { type: "cert-issuer", phase: "ok" } }),
+    );
+    const found = await requestOverSocket(socketPath, "GET", "/status/plugins/cert-letsencrypt-dns01");
+    expect(found.status).toBe(200);
+    expect((found.body as { status: { phase: string } }).status.phase).toBe("ok");
+  });
+
   it("GET /plugins reflects live trust records (tier1's read path to trust data)", async () => {
     const { socketPath, store } = await boot();
     let res = await requestOverSocket(socketPath, "GET", "/plugins");
@@ -249,6 +294,77 @@ describe("status socket handlers (live HTTP over a real Unix socket)", () => {
     expect(secrets).toHaveLength(1);
     expect(secrets[0]!.name).toBe("cert-letsencrypt-dns01/acme-account-key");
     expect(JSON.stringify(res.body)).not.toContain("the-actual-secret-value");
+  });
+
+  it("POST /certs/:name/force-retry returns 503 when no cert store is wired (freshRouter default)", async () => {
+    const { socketPath } = await boot();
+    const res = await requestOverSocket(socketPath, "POST", "/certs/wildcard/force-retry");
+    expect(res.status).toBe(503);
+  });
+
+  describe("POST /certs/:name/force-retry (nudge-class trigger, docs/t6-decisions.md)", () => {
+    async function bootWithCerts() {
+      const { writeRenewalState } = await import("./certs/store.js");
+      const certsDir = await mkdtemp(join(tmpdir(), "wanfw-status-certsdir-"));
+      dirs.push(certsDir);
+      const dbDir = await mkdtemp(join(tmpdir(), "wanfw-status-forceretry-"));
+      dirs.push(dbDir);
+      const heartbeat: HeartbeatState = { current: { phase: "pending-init", ts: "x", version: "0.1.0" } };
+      const nudge: NudgeState = { nudgedAt: null, count: 0 };
+      let retriggered = 0;
+      const router = buildStatusSocketRouter(heartbeat, nudge, {
+        store: new StateStore(join(dbDir, "state.sqlite3")),
+        stagingDir: dbDir,
+        certsDir,
+        onCertForceRetry: () => {
+          retriggered += 1;
+        },
+      });
+      const socketDir = await mkdtemp(join(tmpdir(), "wanfw-status-forceretry-socket-"));
+      dirs.push(socketDir);
+      const socketPath = join(socketDir, "orch-status.sock");
+      servers.push(listenOnUnixSocket(router, socketPath));
+      await new Promise((r) => setTimeout(r, 50));
+      return { socketPath, certsDir, writeRenewalState, retriggeredCount: () => retriggered };
+    }
+
+    it("404s for an unknown cert name and writes nothing", async () => {
+      const { socketPath, certsDir } = await bootWithCerts();
+      const res = await requestOverSocket(socketPath, "POST", "/certs/junk-name/force-retry");
+      expect(res.status).toBe(404);
+      const { existsSync } = await import("node:fs");
+      expect(existsSync(join(certsDir, "junk-name"))).toBe(false);
+    });
+
+    it("202s for the wildcard name even before any cert dir exists (issuance-always-failed case)", async () => {
+      const { socketPath, retriggeredCount } = await bootWithCerts();
+      const res = await requestOverSocket(socketPath, "POST", "/certs/wildcard/force-retry");
+      expect(res.status).toBe(202);
+      expect(res.body).toEqual({ acknowledged: true, cert: "wildcard" });
+      expect(retriggeredCount()).toBe(1);
+    });
+
+    it("clears backoff bookkeeping but keeps lastSuccessAt and lastError, and fires the reconcile trigger", async () => {
+      const { socketPath, certsDir, writeRenewalState, retriggeredCount } = await bootWithCerts();
+      writeRenewalState(certsDir, "wildcard", {
+        consecutiveFailures: 3,
+        lastAttemptAt: "2026-07-12T00:00:00.000Z",
+        lastSuccessAt: "2026-05-01T00:00:00.000Z",
+        lastError: { code: "acme_error", message: "rate limited" },
+        nextAttemptAt: "2026-07-12T12:00:00.000Z",
+      });
+
+      const res = await requestOverSocket(socketPath, "POST", "/certs/wildcard/force-retry");
+      expect(res.status).toBe(202);
+
+      const { readRenewalState } = await import("./certs/store.js");
+      expect(readRenewalState(certsDir, "wildcard")).toEqual({
+        consecutiveFailures: 0,
+        lastSuccessAt: "2026-05-01T00:00:00.000Z",
+        lastError: { code: "acme_error", message: "rate limited" },
+      });
+      expect(retriggeredCount()).toBe(1);
+    });
   });
 
   it("GET /framework mirrors the admin socket's framework doc, null before anything is set (T5.3)", async () => {
@@ -326,6 +442,83 @@ describe("status socket handlers (live HTTP over a real Unix socket)", () => {
     const checks = (res.body as { checks: Array<{ name: string; status: string }> }).checks;
     expect(checks.some((c) => c.name === "docker-socket")).toBe(true);
     expect(checks.some((c) => c.name === "framework-doc")).toBe(true);
+  });
+
+  describe("GET /containers/:name/{logs,stats} (read-only observability, managed containers only)", () => {
+    async function bootWithDocker() {
+      const { FakeDockerClient } = await import("./execute/fake-docker-client.js");
+      const docker = new FakeDockerClient();
+      docker.containers.set("wanfw_kavita", {
+        id: "ctr-1",
+        name: "wanfw_kavita",
+        labels: { "wanfw.managed": "true", "wanfw.service": "kavita" },
+        networks: [],
+        state: "running",
+      });
+      docker.addBystanderContainer("some-other-app");
+      docker.logsResult = "2026-07-25T00:00:00Z hello from kavita\n";
+      docker.statsResult = { cpuPercent: 3.2, memoryBytes: 220_000_000, memoryLimitBytes: 1_000_000_000 };
+
+      const dbDir = await mkdtemp(join(tmpdir(), "wanfw-status-docker-"));
+      dirs.push(dbDir);
+      const heartbeat: HeartbeatState = { current: { phase: "pending-init", ts: "x", version: "0.1.0" } };
+      const nudge: NudgeState = { nudgedAt: null, count: 0 };
+      const router = buildStatusSocketRouter(heartbeat, nudge, {
+        store: new StateStore(join(dbDir, "state.sqlite3")),
+        stagingDir: dbDir,
+        docker,
+      });
+      const socketDir = await mkdtemp(join(tmpdir(), "wanfw-status-docker-socket-"));
+      dirs.push(socketDir);
+      const socketPath = join(socketDir, "orch-status.sock");
+      servers.push(listenOnUnixSocket(router, socketPath));
+      await new Promise((r) => setTimeout(r, 50));
+      return { socketPath, docker };
+    }
+
+    it("returns logs for a managed container, with the tail clamped to 1..1000", async () => {
+      const { socketPath, docker } = await bootWithDocker();
+      const res = await requestOverSocket(socketPath, "GET", "/containers/wanfw_kavita/logs?tail=99999");
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ name: "wanfw_kavita", tail: 1000, logs: "2026-07-25T00:00:00Z hello from kavita\n" });
+      expect(docker.logsCalls).toEqual([{ id: "ctr-1", tail: 1000 }]);
+    });
+
+    it("defaults the tail to 200 when unspecified or garbage", async () => {
+      const { socketPath, docker } = await bootWithDocker();
+      await requestOverSocket(socketPath, "GET", "/containers/wanfw_kavita/logs");
+      await requestOverSocket(socketPath, "GET", "/containers/wanfw_kavita/logs?tail=banana");
+      expect(docker.logsCalls.map((c) => c.tail)).toEqual([200, 200]);
+    });
+
+    it("returns a one-shot stats snapshot for a managed container", async () => {
+      const { socketPath } = await bootWithDocker();
+      const res = await requestOverSocket(socketPath, "GET", "/containers/wanfw_kavita/stats");
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        name: "wanfw_kavita",
+        state: "running",
+        stats: { cpuPercent: 3.2, memoryBytes: 220_000_000, memoryLimitBytes: 1_000_000_000 },
+      });
+    });
+
+    it("404s for an unmanaged bystander container and for unknown names -- structurally invisible, never queried", async () => {
+      const { socketPath, docker } = await bootWithDocker();
+      const bystander = await requestOverSocket(socketPath, "GET", "/containers/some-other-app/logs");
+      expect(bystander.status).toBe(404);
+      const unknown = await requestOverSocket(socketPath, "GET", "/containers/who-dis/stats");
+      expect(unknown.status).toBe(404);
+      expect(docker.logsCalls).toEqual([]);
+      expect(docker.statsCalls).toEqual([]);
+    });
+
+    it("503s when no docker client is wired (freshRouter default)", async () => {
+      const { socketPath } = await boot();
+      const logs = await requestOverSocket(socketPath, "GET", "/containers/wanfw_kavita/logs");
+      expect(logs.status).toBe(503);
+      const stats = await requestOverSocket(socketPath, "GET", "/containers/wanfw_kavita/stats");
+      expect(stats.status).toBe(503);
+    });
   });
 
   it("GET /operator-info mirrors the admin socket's operator info, null before anything is set (T5.5)", async () => {

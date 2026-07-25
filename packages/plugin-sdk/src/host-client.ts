@@ -1,4 +1,5 @@
 import type { JsonRpcConnection } from "@wanfw/pluginhost";
+import type { PluginStatusReport } from "@wanfw/core-schemas";
 
 /**
  * Typed host API client (§6.6/§6.7) over the child's own JSON-RPC
@@ -29,5 +30,16 @@ export class HostApiClient {
 
   async logEmit(level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>): Promise<void> {
     await this.call("log.emit", { level, msg, fields });
+  }
+
+  /**
+   * Reports this plugin's typed status (the per-plugin-type status contract).
+   * Baseline like `log.emit` -- no grant needed -- but structurally checked
+   * server-side: the report's `type` must be one this plugin's own trusted
+   * manifest declares, and the shape must match that type's schema. The
+   * orchestrator stamps `pluginId`/`receivedAt` itself.
+   */
+  async statusReport(status: PluginStatusReport): Promise<void> {
+    await this.call("status.report", { status });
   }
 }

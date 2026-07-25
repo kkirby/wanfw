@@ -1,5 +1,6 @@
 import { mkdirSync, existsSync, readFileSync, writeFileSync, chmodSync, rmSync, readdirSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import type { RenewalState } from "../renewal/scheduler.js";
 
 /**
  * Cert volume (§6.6, §9, T4.5): `wanfw_certs/<name>/gen-<N>/{fullchain.pem,key.pem}`,
@@ -50,13 +51,9 @@ function renewalStatePath(certsDir: string, name: string): string {
   return join(nameDir(certsDir, name), "renewal-state.json");
 }
 
-export interface RenewalState {
-  lastAttemptAt?: string;
-  lastSuccessAt?: string;
-  consecutiveFailures: number;
-  /** The real error from the most recent failed renewal attempt (T4.6's RENEWAL stage), so an operator can see *why* it's retrying, not just that it is. */
-  lastError?: { code: string; message: string };
-}
+// One shared type with the scheduler (they were once duplicated with a
+// "keep in sync" comment; nextAttemptAt's addition unified them).
+export type { RenewalState } from "../renewal/scheduler.js";
 
 /** Renewal attempt/backoff bookkeeping (T4.6), sibling to the generation dirs -- survives orchestrator restarts, atomic write like the `current` pointer. Returns a fresh zero-state if this cert has never had a renewal attempt recorded. */
 export function readRenewalState(certsDir: string, name: string): RenewalState {
@@ -75,6 +72,27 @@ export function writeRenewalState(certsDir: string, name: string, state: Renewal
   const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o640 });
   renameSync(tmp, path);
+}
+
+/**
+ * Force-retry (status socket `POST /certs/:name/force-retry`, docs/t6-decisions.md):
+ * clears failure backoff and pacing so the next reconcile's
+ * `computeRenewalDecision` is eligible immediately. Keeps `lastSuccessAt`
+ * and `lastError` (the UI keeps showing *why* it was failing until the next
+ * attempt resolves); dropping `lastAttemptAt` is what makes it eligible
+ * (`nextEligibleAtMs` without one is the epoch). Deliberately cannot make a
+ * healthy not-yet-due cert renew early -- the `not-yet-due` branch reads
+ * only `storedAt`, which this never touches.
+ */
+export function clearRenewalBackoff(certsDir: string, name: string): RenewalState {
+  const state = readRenewalState(certsDir, name);
+  const cleared: RenewalState = {
+    consecutiveFailures: 0,
+    ...(state.lastSuccessAt ? { lastSuccessAt: state.lastSuccessAt } : {}),
+    ...(state.lastError ? { lastError: state.lastError } : {}),
+  };
+  writeRenewalState(certsDir, name, cleared);
+  return cleared;
 }
 
 function readCurrentGeneration(certsDir: string, name: string): number | undefined {

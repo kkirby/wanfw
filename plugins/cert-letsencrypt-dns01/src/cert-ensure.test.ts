@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { certEnsure, type CertEnsureDeps } from "./cert-ensure.js";
+import { certEnsure, type CertEnsureDeps, type CertIssuerStatusReport } from "./cert-ensure.js";
 import type { AcmeHttpFn, AcmeHttpResponse } from "./acme-client.js";
 import { generateAccountKey } from "./jws.js";
 import { generateCsr } from "./csr.js";
@@ -278,6 +278,75 @@ describe("certEnsure (cert.ensure task, §9 DNS-01 flow)", () => {
     }
 
     expect(order).toEqual(["delete", "threw"]); // delete happened strictly before the catch observed the throw
+  });
+
+  it("reports typed progress at every step boundary (status.report contract), stamping the invocation's certName", async () => {
+    const server = fakeAcmeServer();
+    const reports: CertIssuerStatusReport[] = [];
+    const { deps, dnsSetCalls } = baseDeps({
+      http: server.http,
+      statusReport: (status) => reports.push(status),
+    });
+    deps.resolveTxt = async (name) => {
+      const lastSet = dnsSetCalls.at(-1) as { record: { name: string; value: string } } | undefined;
+      if (lastSet && lastSet.record.name === name) return [lastSet.record.value];
+      return [];
+    };
+
+    await certEnsure(deps, { zone: "example.tld", names: ["example.tld"], certName: "primary" });
+
+    expect(reports.map((r) => r.currentStep)).toEqual([
+      "account",
+      "order",
+      "authorization",
+      "dns-publish",
+      "challenge",
+      "finalize",
+      "download",
+      "store",
+    ]);
+    expect(reports.at(-1)!.phase).toBe("ok");
+    expect(reports.every((r) => r.phase === "ok" || r.phase === "working")).toBe(true);
+    expect(reports.every((r) => r.certName === "primary")).toBe(true);
+  });
+
+  it("reports dns-propagation progress while polling, and a final phase:error report on a propagation timeout -- still cleaning up the TXT record", async () => {
+    const server = fakeAcmeServer();
+    const reports: CertIssuerStatusReport[] = [];
+    const { deps, dnsDeleteCalls } = baseDeps({
+      http: server.http,
+      resolveTxt: async () => [], // never propagates
+      statusReport: (status) => reports.push(status),
+    });
+
+    await expect(certEnsure(deps, { zone: "example.tld", names: ["example.tld"], certName: "primary" })).rejects.toThrow(
+      /never propagated/,
+    );
+
+    expect(reports.some((r) => r.currentStep === "dns-propagation" && r.phase === "working")).toBe(true);
+    const last = reports.at(-1)!;
+    expect(last.phase).toBe("error");
+    expect(last.lastError?.message).toContain("never propagated");
+    expect(last.certName).toBe("primary");
+    expect(dnsDeleteCalls).toHaveLength(1); // T4.4's cleanup discipline is unaffected by status reporting
+  });
+
+  it("a throwing statusReport implementation never fails issuance (fire-and-forget guard)", async () => {
+    const server = fakeAcmeServer();
+    const { deps, dnsSetCalls, certsStoreCalls } = baseDeps({
+      http: server.http,
+      statusReport: () => {
+        throw new Error("status pipe broken");
+      },
+    });
+    deps.resolveTxt = async (name) => {
+      const lastSet = dnsSetCalls.at(-1) as { record: { name: string; value: string } } | undefined;
+      if (lastSet && lastSet.record.name === name) return [lastSet.record.value];
+      return [];
+    };
+
+    await expect(certEnsure(deps, { zone: "example.tld", names: ["example.tld"], certName: "primary" })).resolves.toEqual({});
+    expect(certsStoreCalls).toHaveLength(1);
   });
 
   it("throws when no dns-01 challenge is offered for an identifier", async () => {

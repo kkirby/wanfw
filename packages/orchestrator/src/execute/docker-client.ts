@@ -55,6 +55,13 @@ export interface NetworkDriverOptions {
   gateway?: string;
 }
 
+/** One-shot CPU/memory snapshot of a managed container (`GET /containers/:name/stats`). */
+export interface ContainerStats {
+  cpuPercent: number;
+  memoryBytes: number;
+  memoryLimitBytes: number;
+}
+
 export interface DockerClient {
   findManagedNetworkByName(name: string): Promise<DockerNetworkInfo | undefined>;
   /**
@@ -85,6 +92,18 @@ export interface DockerClient {
   listManagedContainers(): Promise<DockerContainerInfo[]>;
   listManagedNetworks(): Promise<DockerNetworkInfo[]>;
   listManagedVolumes(): Promise<DockerVolumeInfo[]>;
+
+  /**
+   * Read-only observability for the status socket (docs/t6-decisions.md
+   * decision 3). Both take a container *id* -- callers resolve names via
+   * `findManagedContainerByName` first, so unmanaged bystanders stay
+   * structurally invisible (no code path hands an arbitrary name to
+   * dockerode). Logs are the last `tail` lines, stdout+stderr interleaved,
+   * timestamps on, demuxed from Docker's multiplexed stream framing; stats
+   * are a single non-streaming snapshot.
+   */
+  containerLogs(id: string, tail: number): Promise<string>;
+  containerStats(id: string): Promise<ContainerStats>;
   removeNetwork(id: string): Promise<void>;
   removeVolume(name: string): Promise<void>;
 
@@ -130,6 +149,42 @@ const MANAGED_LABEL = "wanfw.managed";
 function containingSlash24(ip: string): string {
   const octets = ip.split(".");
   return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
+}
+
+/**
+ * Docker attach/logs multiplex framing: when a container has no TTY, the
+ * Engine API interleaves stdout/stderr as frames with an 8-byte header --
+ * stream byte (0/1/2), three zero bytes, then a u32be payload length. With
+ * a TTY the same endpoint returns raw bytes with no framing at all, and
+ * dockerode's types don't tell you which you got. This helper detects a
+ * plausible frame header and demuxes; anything else passes through raw.
+ * Pure and exported for unit tests -- the only risky part of log fetching.
+ */
+export function demuxDockerLogs(buf: Buffer): string {
+  const looksFramed = (b: Buffer, offset: number): boolean =>
+    b.length >= offset + 8 &&
+    (b[offset] === 0 || b[offset] === 1 || b[offset] === 2) &&
+    b[offset + 1] === 0 &&
+    b[offset + 2] === 0 &&
+    b[offset + 3] === 0;
+
+  if (!looksFramed(buf, 0)) return buf.toString("utf8");
+
+  const parts: string[] = [];
+  let offset = 0;
+  while (offset + 8 <= buf.length) {
+    if (!looksFramed(buf, offset)) {
+      // Mid-stream framing violation: safer to emit the remainder raw than
+      // to silently drop it.
+      parts.push(buf.subarray(offset).toString("utf8"));
+      break;
+    }
+    const length = buf.readUInt32BE(offset + 4);
+    const start = offset + 8;
+    parts.push(buf.subarray(start, Math.min(start + length, buf.length)).toString("utf8"));
+    offset = start + length;
+  }
+  return parts.join("");
 }
 
 export function buildRealDockerClient(socketPath?: string): DockerClient {
@@ -307,6 +362,47 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
       } catch (err) {
         return { ok: false, reason: (err as Error).message };
       }
+    },
+
+    async containerLogs(id, tail) {
+      // With follow:false the Engine API returns the whole log as one
+      // buffer, but dockerode's overload types claim a stream on some
+      // versions -- hence the runtime Buffer check instead of a cast-and-hope.
+      const raw: unknown = await docker.getContainer(id).logs({
+        follow: false,
+        stdout: true,
+        stderr: true,
+        tail,
+        timestamps: true,
+      });
+      if (Buffer.isBuffer(raw)) return demuxDockerLogs(raw);
+      if (typeof raw === "string") return raw;
+      // Stream fallback (older dockerode typings/behavior): drain it.
+      const chunks: Buffer[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const stream = raw as NodeJS.ReadableStream;
+        stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+        stream.on("end", () => resolve());
+        stream.on("error", reject);
+      });
+      return demuxDockerLogs(Buffer.concat(chunks));
+    },
+
+    async containerStats(id) {
+      const stats = (await docker.getContainer(id).stats({ stream: false })) as {
+        cpu_stats?: { cpu_usage?: { total_usage?: number; percpu_usage?: number[] }; system_cpu_usage?: number; online_cpus?: number };
+        precpu_stats?: { cpu_usage?: { total_usage?: number }; system_cpu_usage?: number };
+        memory_stats?: { usage?: number; limit?: number };
+      };
+      const cpuDelta = (stats.cpu_stats?.cpu_usage?.total_usage ?? 0) - (stats.precpu_stats?.cpu_usage?.total_usage ?? 0);
+      const systemDelta = (stats.cpu_stats?.system_cpu_usage ?? 0) - (stats.precpu_stats?.system_cpu_usage ?? 0);
+      const cpuCount = stats.cpu_stats?.online_cpus ?? stats.cpu_stats?.cpu_usage?.percpu_usage?.length ?? 1;
+      const cpuPercent = cpuDelta > 0 && systemDelta > 0 ? (cpuDelta / systemDelta) * cpuCount * 100 : 0;
+      return {
+        cpuPercent,
+        memoryBytes: stats.memory_stats?.usage ?? 0,
+        memoryLimitBytes: stats.memory_stats?.limit ?? 0,
+      };
     },
 
     async exec(containerName, cmd) {

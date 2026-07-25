@@ -1,6 +1,7 @@
-import { Badge, Card, Stack, Table, TableTbody, TableTd, TableTh, TableThead, TableTr, Text, Title } from "@mantine/core";
+import { Badge, Card, Group, Stack, Table, TableTbody, TableTd, TableTh, TableThead, TableTr, Text, Title } from "@mantine/core";
 import { listCerts } from "../../../lib/orch";
 import { StageErrorAlert, UnreachableAlert } from "../../../components/error-alert/ErrorAlert";
+import { ForceRetryButton } from "./force-retry-button";
 
 export const dynamic = "force-dynamic";
 
@@ -32,6 +33,7 @@ export default async function CertsPage() {
                 <TableTh>Current generation</TableTh>
                 <TableTh>Stored</TableTh>
                 <TableTh>Renewal</TableTh>
+                <TableTh>Next attempt</TableTh>
               </TableTr>
             </TableThead>
             <TableTbody>
@@ -48,11 +50,26 @@ export default async function CertsPage() {
                   <TableTd>{cert.meta?.storedAt ? new Date(cert.meta.storedAt).toLocaleString() : "never"}</TableTd>
                   <TableTd>
                     {cert.renewal.consecutiveFailures > 0 ? (
-                      <Badge color="orange">{cert.renewal.consecutiveFailures} failed attempt(s)</Badge>
+                      <Group gap="xs">
+                        <Badge color="orange">{cert.renewal.consecutiveFailures} failed attempt(s)</Badge>
+                        <ForceRetryButton certName={cert.name} />
+                      </Group>
                     ) : cert.renewal.lastSuccessAt ? (
                       <Badge color="green">last succeeded {new Date(cert.renewal.lastSuccessAt).toLocaleString()}</Badge>
                     ) : (
                       <Badge color="gray">no attempts recorded</Badge>
+                    )}
+                  </TableTd>
+                  <TableTd>
+                    {cert.renewal.nextAttemptAt ? (
+                      <Text size="sm">
+                        {cert.renewal.consecutiveFailures > 0 ? "retrying " : ""}
+                        {new Date(cert.renewal.nextAttemptAt).toLocaleString()}
+                      </Text>
+                    ) : (
+                      <Text size="sm" c="dimmed">
+                        —
+                      </Text>
                     )}
                   </TableTd>
                 </TableTr>
