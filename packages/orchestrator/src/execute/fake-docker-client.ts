@@ -1,4 +1,5 @@
 import type {
+  ContainerStats,
   CreateContainerOptions,
   DockerClient,
   DockerContainerInfo,
@@ -15,6 +16,10 @@ export class FakeDockerClient implements DockerClient {
   containers = new Map<string, DockerContainerInfo>();
   execCalls: Array<{ containerName: string; cmd: string[] }> = [];
   execResult: { exitCode: number; output: string } = { exitCode: 0, output: "ok" };
+  logsCalls: Array<{ id: string; tail: number }> = [];
+  logsResult = "";
+  statsCalls: string[] = [];
+  statsResult: ContainerStats = { cpuPercent: 0, memoryBytes: 0, memoryLimitBytes: 0 };
   private nextId = 1;
 
   async findManagedNetworkByName(name: string) {
@@ -39,7 +44,11 @@ export class FakeDockerClient implements DockerClient {
   }
 
   async findManagedContainerByName(name: string) {
-    return this.containers.get(name);
+    // Label-filtered like the real client (its Docker API query filters on
+    // wanfw.managed=true), so bystander containers are invisible here too --
+    // load-bearing for the status socket's logs/stats 404 tests.
+    const info = this.containers.get(name);
+    return info?.labels["wanfw.managed"] === "true" ? info : undefined;
   }
 
   async createContainer(options: CreateContainerOptions) {
@@ -71,6 +80,16 @@ export class FakeDockerClient implements DockerClient {
   async exec(containerName: string, cmd: string[]) {
     this.execCalls.push({ containerName, cmd });
     return this.execResult;
+  }
+
+  async containerLogs(id: string, tail: number) {
+    this.logsCalls.push({ id, tail });
+    return this.logsResult;
+  }
+
+  async containerStats(id: string) {
+    this.statsCalls.push(id);
+    return this.statsResult;
   }
 
   async listManagedContainers() {

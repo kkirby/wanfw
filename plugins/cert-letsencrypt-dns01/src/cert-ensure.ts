@@ -27,6 +27,31 @@ export interface DnsRecord {
   ttl?: number;
 }
 
+/**
+ * Hand-declared subset of core-schemas' CertIssuerStatus (this bundle ships
+ * dependency-free -- same reasoning as main.ts's hand-rolled JSON-RPC -- so
+ * the step union lives here rather than being imported; the orchestrator
+ * validates every report against the real schema regardless).
+ */
+export type CertIssuerStep =
+  | "account"
+  | "order"
+  | "authorization"
+  | "dns-publish"
+  | "dns-propagation"
+  | "challenge"
+  | "finalize"
+  | "download"
+  | "store";
+
+export interface CertIssuerStatusReport {
+  phase: "working" | "ok" | "error";
+  currentStep?: CertIssuerStep;
+  certName?: string;
+  message?: string;
+  lastError?: { code: string; message: string };
+}
+
 /** Every side-effecting dependency injected -- host API calls (secrets, DNS broker, cert storage), the ACME HTTP transport, DNS propagation checking, and time, so the full flow (including its failure paths) is unit-testable with zero real network or wall-clock waits. */
 export interface CertEnsureDeps {
   http: AcmeHttpFn;
@@ -40,6 +65,8 @@ export interface CertEnsureDeps {
   /** Resolves a TXT record via real DNS (authoritative NS first, then public resolvers per §9) -- returns the TXT values seen, or [] if not yet visible. Injected so propagation polling is fully testable without real DNS or real waits. */
   resolveTxt: (name: string) => Promise<string[]>;
   sleep: (ms: number) => Promise<void>;
+  /** Optional, synchronous fire-and-forget progress reporting (status.report host API) -- issuance must never fail or slow down because a status write did, so implementations swallow their own errors and certEnsure additionally guards every call. */
+  statusReport?: (status: CertIssuerStatusReport) => void;
   generateAccountKeyPair?: () => AccountKeyPair;
   generateCertKeyPair?: () => CertificateKeyPair;
   now?: () => number;
@@ -74,13 +101,24 @@ function txtRecordNameFor(identifier: string): string {
   return `_acme-challenge.${base}`;
 }
 
-async function waitForPropagation(deps: CertEnsureDeps, recordName: string, expectedValue: string): Promise<void> {
+async function waitForPropagation(
+  deps: CertEnsureDeps,
+  recordName: string,
+  expectedValue: string,
+  report: (status: Omit<CertIssuerStatusReport, "certName">) => void,
+): Promise<void> {
   const now = deps.now ?? Date.now;
-  const deadline = now() + POLL_TIMEOUT_MS;
+  const start = now();
+  const deadline = start + POLL_TIMEOUT_MS;
   while (now() < deadline) {
     const values = await deps.resolveTxt(recordName);
     void deps.dnsQuery(recordName, "TXT", values); // advisory logging only, per §6.6
     if (values.includes(expectedValue)) return;
+    report({
+      phase: "working",
+      currentStep: "dns-propagation",
+      message: `waiting for TXT '${recordName}': ${Math.round((now() - start) / 1000)}s / ${POLL_TIMEOUT_MS / 1000}s`,
+    });
     await deps.sleep(POLL_INTERVAL_MS);
   }
   throw new Error(`DNS-01 TXT record for '${recordName}' never propagated within ${POLL_TIMEOUT_MS}ms`);
@@ -115,86 +153,110 @@ async function pollUntilDone<T extends { status: string }>(
  * exception alike.
  */
 export async function certEnsure(deps: CertEnsureDeps, input: CertEnsureInput): Promise<CertEnsureOutput> {
-  const accountKey = await loadOrCreateAccountKey(deps);
-  const dir = await fetchDirectory(deps.http, deps.directoryUrl);
-  let nonce = await fetchNonce(deps.http, dir.newNonce);
-
-  const account = await createAccount(deps.http, dir, accountKey, nonce);
-  nonce = account.nextNonce;
-
-  const order = await createOrder(deps.http, dir, accountKey, account.accountUrl, nonce, input.names);
-  nonce = order.nextNonce;
-
-  const thumbprint = jwkThumbprint(accountKey.publicKeyPem);
-
-  for (const authUrl of order.order.authorizations) {
-    const fetched = await fetchAuthorization(deps.http, accountKey, account.accountUrl, nonce, authUrl);
-    nonce = fetched.nextNonce;
-    const authorization: AcmeAuthorization = fetched.authorization;
-
-    // RFC 8555 §7.1.4: a server MAY reuse an existing valid authorization
-    // for an identifier instead of issuing a fresh pending one -- both
-    // Pebble (its own boot log: "attempt authz reuse for each identifier
-    // 50% of the time") and real production Let's Encrypt do this. An
-    // already-valid authorization's challenges are no longer in "pending"
-    // state, so POSTing a challenge response against one is a protocol
-    // violation the server is entitled to reject; skip straight past this
-    // authorization (no TXT record needed at all) rather than always
-    // attempting to complete it. Found live (T4.7): without this check,
-    // a renewal request for an already-authorized name silently failed
-    // every time Pebble happened to reuse the prior authorization.
-    if (authorization.status === "valid") continue;
-
-    const challenge = authorization.challenges.find((c) => c.type === "dns-01");
-    if (!challenge) throw new Error(`no dns-01 challenge offered for '${authorization.identifier.value}'`);
-
-    const recordName = txtRecordNameFor(authorization.identifier.value);
-    const txtValue = dns01TxtValue(challenge.token, thumbprint);
-    const record: DnsRecord = { type: "TXT", name: recordName, value: txtValue, ttl: 60 };
-
-    await deps.dnsSetRecord(input.zone, record);
+  // Fire-and-forget progress reporting: never throws, never awaited, always
+  // stamps the invocation's own certName so main.ts's per-process deps
+  // object stays dumb.
+  const report = (status: Omit<CertIssuerStatusReport, "certName">): void => {
     try {
-      await waitForPropagation(deps, recordName, txtValue);
-
-      const responded = await respondToChallenge(deps.http, accountKey, account.accountUrl, nonce, challenge.url);
-      nonce = responded.nextNonce;
-
-      const polled = await pollUntilDone<AcmeAuthorization>(
-        deps,
-        (n) => pollResource<AcmeAuthorization>(deps.http, accountKey, account.accountUrl, n, authUrl),
-        nonce,
-        ["valid"],
-      );
-      nonce = polled.nextNonce;
-      if (polled.resource.status !== "valid") {
-        throw new Error(`authorization for '${authorization.identifier.value}' did not validate (status: ${polled.resource.status})`);
-      }
-    } finally {
-      // Always attempted, including on every failure path above -- the
-      // exact property T4.4's "Done when" requires be tested explicitly.
-      await deps.dnsDeleteRecord(input.zone, record);
+      deps.statusReport?.({ ...status, certName: input.certName });
+    } catch {
+      // status must never fail issuance
     }
+  };
+
+  try {
+    report({ phase: "working", currentStep: "account" });
+    const accountKey = await loadOrCreateAccountKey(deps);
+    const dir = await fetchDirectory(deps.http, deps.directoryUrl);
+    let nonce = await fetchNonce(deps.http, dir.newNonce);
+
+    const account = await createAccount(deps.http, dir, accountKey, nonce);
+    nonce = account.nextNonce;
+
+    report({ phase: "working", currentStep: "order" });
+    const order = await createOrder(deps.http, dir, accountKey, account.accountUrl, nonce, input.names);
+    nonce = order.nextNonce;
+
+    const thumbprint = jwkThumbprint(accountKey.publicKeyPem);
+
+    for (const authUrl of order.order.authorizations) {
+      report({ phase: "working", currentStep: "authorization" });
+      const fetched = await fetchAuthorization(deps.http, accountKey, account.accountUrl, nonce, authUrl);
+      nonce = fetched.nextNonce;
+      const authorization: AcmeAuthorization = fetched.authorization;
+
+      // RFC 8555 §7.1.4: a server MAY reuse an existing valid authorization
+      // for an identifier instead of issuing a fresh pending one -- both
+      // Pebble (its own boot log: "attempt authz reuse for each identifier
+      // 50% of the time") and real production Let's Encrypt do this. An
+      // already-valid authorization's challenges are no longer in "pending"
+      // state, so POSTing a challenge response against one is a protocol
+      // violation the server is entitled to reject; skip straight past this
+      // authorization (no TXT record needed at all) rather than always
+      // attempting to complete it. Found live (T4.7): without this check,
+      // a renewal request for an already-authorized name silently failed
+      // every time Pebble happened to reuse the prior authorization.
+      if (authorization.status === "valid") continue;
+
+      const challenge = authorization.challenges.find((c) => c.type === "dns-01");
+      if (!challenge) throw new Error(`no dns-01 challenge offered for '${authorization.identifier.value}'`);
+
+      const recordName = txtRecordNameFor(authorization.identifier.value);
+      const txtValue = dns01TxtValue(challenge.token, thumbprint);
+      const record: DnsRecord = { type: "TXT", name: recordName, value: txtValue, ttl: 60 };
+
+      report({ phase: "working", currentStep: "dns-publish", message: `publishing TXT '${recordName}'` });
+      await deps.dnsSetRecord(input.zone, record);
+      try {
+        await waitForPropagation(deps, recordName, txtValue, report);
+
+        report({ phase: "working", currentStep: "challenge" });
+        const responded = await respondToChallenge(deps.http, accountKey, account.accountUrl, nonce, challenge.url);
+        nonce = responded.nextNonce;
+
+        const polled = await pollUntilDone<AcmeAuthorization>(
+          deps,
+          (n) => pollResource<AcmeAuthorization>(deps.http, accountKey, account.accountUrl, n, authUrl),
+          nonce,
+          ["valid"],
+        );
+        nonce = polled.nextNonce;
+        if (polled.resource.status !== "valid") {
+          throw new Error(`authorization for '${authorization.identifier.value}' did not validate (status: ${polled.resource.status})`);
+        }
+      } finally {
+        // Always attempted, including on every failure path above -- the
+        // exact property T4.4's "Done when" requires be tested explicitly.
+        await deps.dnsDeleteRecord(input.zone, record);
+      }
+    }
+
+    report({ phase: "working", currentStep: "finalize" });
+    const { csrDer, keyPair } = generateCsr(deps.generateCertKeyPair ?? defaultCertKeyPair, input.names);
+    const finalized = await finalizeOrder(deps.http, accountKey, account.accountUrl, nonce, order.order.finalize, csrDer);
+    nonce = finalized.nextNonce;
+
+    const polledOrder = await pollUntilDone<AcmeOrder>(
+      deps,
+      (n) => pollResource<AcmeOrder>(deps.http, accountKey, account.accountUrl, n, order.orderUrl),
+      nonce,
+      ["valid"],
+    );
+    nonce = polledOrder.nextNonce;
+    if (polledOrder.resource.status !== "valid" || !polledOrder.resource.certificate) {
+      throw new Error(`order did not finalize to a valid certificate (status: ${polledOrder.resource.status})`);
+    }
+
+    report({ phase: "working", currentStep: "download" });
+    const downloaded = await downloadCertificate(deps.http, accountKey, account.accountUrl, nonce, polledOrder.resource.certificate);
+    await deps.certsStore(input.certName, downloaded.certPem, keyPair.privateKeyPem, { names: input.names });
+    report({ phase: "ok", currentStep: "store" });
+
+    return {};
+  } catch (err) {
+    report({ phase: "error", lastError: { code: "cert-ensure-failed", message: (err as Error).message } });
+    throw err;
   }
-
-  const { csrDer, keyPair } = generateCsr(deps.generateCertKeyPair ?? defaultCertKeyPair, input.names);
-  const finalized = await finalizeOrder(deps.http, accountKey, account.accountUrl, nonce, order.order.finalize, csrDer);
-  nonce = finalized.nextNonce;
-
-  const polledOrder = await pollUntilDone<AcmeOrder>(
-    deps,
-    (n) => pollResource<AcmeOrder>(deps.http, accountKey, account.accountUrl, n, order.orderUrl),
-    nonce,
-    ["valid"],
-  );
-  nonce = polledOrder.nextNonce;
-  if (polledOrder.resource.status !== "valid" || !polledOrder.resource.certificate) {
-    throw new Error(`order did not finalize to a valid certificate (status: ${polledOrder.resource.status})`);
-  }
-
-  const downloaded = await downloadCertificate(deps.http, accountKey, account.accountUrl, nonce, polledOrder.resource.certificate);
-  await deps.certsStore(input.certName, downloaded.certPem, keyPair.privateKeyPem, { names: input.names });
-
-  return {};
 }
 
 function defaultCertKeyPair(): CertificateKeyPair {

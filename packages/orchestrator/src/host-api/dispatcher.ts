@@ -1,3 +1,4 @@
+import { compilePluginStatusValidators, type PluginStatusDoc, type PluginStatusReport, type PluginType } from "@wanfw/core-schemas";
 import type { StateStore } from "../state-store/store.js";
 import { IpamExhaustedError } from "../state-store/store.js";
 import type { Logger } from "../logger.js";
@@ -34,6 +35,8 @@ export interface HostApiDispatcherDeps {
   onCertChange?: () => void;
   /** `net.probeNetwork` (T5.2, ADR-1): the real Docker-daemon-backed macvlan feasibility check, injected as a plain function (not the whole `DockerClient`) so this module stays decoupled from Docker specifics, same reasoning as every other host API dependency here. */
   probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
+  /** `status.report` persistence: a plain function (house style, see `probeNetwork`) that stores the orchestrator-stamped status doc at wanfw_status/plugins/<id>.json. */
+  writePluginStatus?: (doc: PluginStatusDoc) => Promise<void>;
 }
 
 /**
@@ -61,9 +64,15 @@ export interface HostApiDispatcherDeps {
  * checked by reading the calling plugin's own trusted manifest `types`
  * rather than a capability grant, since address bookkeeping isn't a
  * powerful/dangerous action in the same sense secrets or DNS writes are.
+ * `status.report` (the per-plugin-type status contract) is gated the same
+ * structural way: a plugin may only report status as a type its own
+ * trusted manifest declares, and the report must validate against that
+ * type's schema from core-schemas; the stored doc's `pluginId` and
+ * `receivedAt` are stamped here, never trusted from the report.
  */
 export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: unknown) => Promise<unknown> {
   const { store, log, secretsDir, certsDir, bundlesDir, rolesHolder, pluginInvoker } = deps;
+  const pluginStatusValidators = compilePluginStatusValidators();
 
   function decodedGrants(pluginId: string): DecodedGrant[] {
     return store.listGrants(pluginId).map((g) => ({ cap: g.cap, scope: JSON.parse(g.scope_json) as Record<string, unknown> }));
@@ -176,6 +185,26 @@ export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: un
       }
       store.releaseIp(ip);
       log.info("ipam address released", { component: "plugin", pluginId, ip });
+      return {};
+    },
+    "status.report": async (pluginId, args) => {
+      // Baseline, structural check like `ipam.*`: a plugin may only report
+      // status as a type its own trusted manifest declares -- and the report
+      // must match that type's schema (the per-plugin-type status contract).
+      // `pluginId`/`receivedAt` are stamped here, never taken from the
+      // report; the schemas' additionalProperties:false rejects smuggling.
+      const { status } = (args ?? {}) as { status?: PluginStatusReport };
+      const reportedType = status && typeof status === "object" ? status.type : undefined;
+      const types = await callingPluginTypes(pluginId);
+      if (!reportedType || !types.includes(reportedType)) {
+        throw new CapabilityError(`status.report denied: ${pluginId} is not a trusted '${reportedType ?? "unknown"}' plugin`);
+      }
+      const validate = pluginStatusValidators[reportedType as PluginType];
+      if (!validate(status)) {
+        const detail = (validate.errors ?? []).map((e) => `${e.instancePath || "/"} ${e.message}`).join("; ");
+        throw new CapabilityError(`status.report rejected: invalid ${reportedType} status shape: ${detail}`);
+      }
+      await deps.writePluginStatus?.({ pluginId, receivedAt: new Date().toISOString(), status });
       return {};
     },
     "net.probeNetwork": async (pluginId, args) => {

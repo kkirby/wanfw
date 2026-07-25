@@ -87,10 +87,13 @@ describe("runDoctorChecks (T5.4)", () => {
     expect(find(noneChecks, "proxy-container").status).toBe("fail");
 
     const runningDocker = new FakeDockerClient();
+    // wanfw.managed=true matches how EXECUTE really labels the proxy
+    // (ensure.ts baseLabels) -- the fake's findManagedContainerByName
+    // filters on it like the real client's Docker API query does.
     runningDocker.containers.set(PROXY_CONTAINER_NAME, {
       id: "1",
       name: PROXY_CONTAINER_NAME,
-      labels: {},
+      labels: { "wanfw.managed": "true" },
       networks: [],
       state: "running",
     });
@@ -101,7 +104,7 @@ describe("runDoctorChecks (T5.4)", () => {
     stoppedDocker.containers.set(PROXY_CONTAINER_NAME, {
       id: "1",
       name: PROXY_CONTAINER_NAME,
-      labels: {},
+      labels: { "wanfw.managed": "true" },
       networks: [],
       state: "exited",
     });

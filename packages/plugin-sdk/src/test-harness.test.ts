@@ -62,4 +62,25 @@ describe("invokePluginForTest", () => {
     expect(result).toBeUndefined();
     expect(error).toBeInstanceOf(FakeCapabilityError);
   });
+
+  it("records statusReport calls (per-plugin-type status contract) and can deny them like any other host method", async () => {
+    const { hostCalls } = await invokePluginForTest({
+      task: async (_input, host: HostApiClient) => {
+        await host.statusReport({ type: "deploy", phase: "working" });
+        return { ok: true };
+      },
+      input: {},
+    });
+    expect(hostCalls).toEqual([{ method: "statusReport", args: [{ type: "deploy", phase: "working" }] }]);
+
+    const denied = await invokePluginForTest({
+      task: async (_input, host: HostApiClient) => {
+        await host.statusReport({ type: "deploy", phase: "working" });
+        return { ok: true };
+      },
+      input: {},
+      denyMethods: ["statusReport"],
+    });
+    expect(denied.error).toBeInstanceOf(FakeCapabilityError);
+  });
 });

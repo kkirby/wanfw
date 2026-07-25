@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wanfw.dev/schemas/plugin-status/network-provider.schema.json",
+  "title": "network-provider plugin status report (status.report contract)",
+  "type": "object",
+  "properties": {
+    "type": { "const": "network-provider" },
+    "phase": { "type": "string", "enum": ["idle", "working", "ok", "error"] },
+    "message": { "type": "string", "maxLength": 500 },
+    "lastError": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "mode": { "type": "string", "enum": ["bridge", "macvlan"] }
+  },
+  "required": ["type", "phase"],
+  "additionalProperties": false
+}
