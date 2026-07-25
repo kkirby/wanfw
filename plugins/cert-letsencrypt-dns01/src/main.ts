@@ -123,6 +123,12 @@ const deps: CertEnsureDeps = {
     }
   },
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  // Fire-and-forget: status must never fail or slow down issuance, so the
+  // host call's promise is deliberately not awaited and its rejection is
+  // swallowed (the orchestrator validates/stores it or it just doesn't land).
+  statusReport: (status) => {
+    void callHost("status.report", { status: { type: "cert-issuer", ...status } }).catch(() => {});
+  },
 };
 
 const rl = createInterface({ input: process.stdin });

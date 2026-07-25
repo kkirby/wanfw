@@ -3,6 +3,7 @@ import Link from "next/link";
 import { listServiceStatuses, type ServiceStatusDoc } from "../../../lib/orch";
 import { listServiceIds, readServiceDoc } from "../../../lib/desired-write";
 import { PHASE_COLOR, StageErrorAlert, UnreachableAlert } from "../../../components/error-alert/ErrorAlert";
+import { LogsModal } from "./logs-modal";
 
 export const dynamic = "force-dynamic";
 
@@ -15,6 +16,7 @@ export default async function ServicesPage() {
     phase: string;
     needsPersist?: boolean;
     certNotAfter: ServiceStatusDoc["certNotAfter"] | null;
+    containerName?: string;
     lastError?: ServiceStatusDoc["lastError"];
   }> = [];
 
@@ -33,6 +35,7 @@ export default async function ServicesPage() {
         phase: status?.phase ?? "pending",
         needsPersist: Boolean(status?.needsPersist),
         certNotAfter: status?.certNotAfter ?? null,
+        containerName: status?.containerName,
         lastError: status?.lastError,
       };
     });
@@ -84,9 +87,12 @@ export default async function ServicesPage() {
                     {row.certNotAfter ? new Date(row.certNotAfter).toLocaleDateString() : "—"}
                   </TableTd>
                   <TableTd>
-                    <Button component={Link} href={`/services/${row.id}`} variant="light" size="xs">
-                      Edit
-                    </Button>
+                    <Group gap="xs" wrap="nowrap">
+                      <Button component={Link} href={`/services/${row.id}`} variant="light" size="xs">
+                        Edit
+                      </Button>
+                      <LogsModal containerName={row.containerName} />
+                    </Group>
                   </TableTd>
                 </TableTr>
               ))}

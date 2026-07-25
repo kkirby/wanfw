@@ -114,6 +114,7 @@ export interface ServiceStatusDoc {
   phase: "pending" | "reconciling" | "live" | "degraded" | "pending-approval" | "error";
   endpoints: string[];
   certNotAfter: string | null;
+  containerName?: string;
   lastError?: { stage: string; plugin?: string; message: string };
   needsPersist?: { toVersion: number };
 }
@@ -165,6 +166,7 @@ export interface RenewalState {
   lastSuccessAt?: string;
   consecutiveFailures: number;
   lastError?: { code: string; message: string };
+  nextAttemptAt?: string;
 }
 
 export interface CertListEntry {
@@ -224,6 +226,51 @@ export interface AuditEntry {
 export async function listAuditEntries(): Promise<AuditEntry[]> {
   const res = await orchRequest("GET", "/audit");
   return ((res.body as { entries: AuditEntry[] } | undefined)?.entries) ?? [];
+}
+
+/** Hand-duplicated (house rule: tier1 never imports orchestrator/core-schemas) mirror of core-schemas' PluginStatusDoc -- the per-plugin-type status contract. Rendered defensively: every per-type field is optional-chained. */
+export interface PluginStatusDoc {
+  pluginId: string;
+  receivedAt: string;
+  status: {
+    type: "cert-issuer" | "dns-provider" | "deploy" | "network-provider" | "proxy-engine";
+    phase: "idle" | "working" | "ok" | "error";
+    message?: string;
+    lastError?: { code: string; message: string };
+    certName?: string;
+    currentStep?: string;
+    attemptStartedAt?: string;
+    lastOperation?: { action: "set" | "delete"; zone: string; recordName: string };
+    lastPlanServiceId?: string;
+    mode?: "bridge" | "macvlan";
+    lastReloadOk?: boolean;
+  };
+}
+
+/** Latest status.report doc per trusted plugin (GET /status/plugins) -- same read-only mirror pattern as every other read here. */
+export async function listPluginStatuses(): Promise<PluginStatusDoc[]> {
+  const res = await orchRequest("GET", "/status/plugins");
+  return ((res.body as { plugins: PluginStatusDoc[] } | undefined)?.plugins) ?? [];
+}
+
+export interface ContainerStats {
+  cpuPercent: number;
+  memoryBytes: number;
+  memoryLimitBytes: number;
+}
+
+/** Last `tail` log lines of a managed container -- 404s for anything not labeled wanfw.managed=true (docs/t6-decisions.md decision 3). */
+export async function getContainerLogs(name: string, tail = 200): Promise<OrchRequestResult> {
+  return orchRequest("GET", `/containers/${encodeURIComponent(name)}/logs?tail=${tail}`);
+}
+
+export async function getContainerStats(name: string): Promise<OrchRequestResult> {
+  return orchRequest("GET", `/containers/${encodeURIComponent(name)}/stats`);
+}
+
+/** Nudge-class trigger (docs/t6-decisions.md decision 1): clears the cert's renewal backoff and fires a reconcile. The one deliberate non-GET besides /nudge this module ever sends. */
+export async function forceRetryCert(name: string): Promise<OrchRequestResult> {
+  return orchRequest("POST", `/certs/${encodeURIComponent(name)}/force-retry`);
 }
 
 export type DoctorStatus = "pass" | "fail" | "warn" | "info" | "skip";

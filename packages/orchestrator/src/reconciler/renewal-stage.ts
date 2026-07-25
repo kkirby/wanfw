@@ -3,7 +3,7 @@ import type { PlanGraph, PluginInvoker } from "./plan-stage.js";
 import { WILDCARD_CERT_NAME } from "./plan-stage.js";
 import type { FrameworkRolesHolder } from "./core-stages.js";
 import type { DesiredState } from "../desired-state/index.js";
-import { computeRenewalDecision, isEscalated, type RenewalState } from "../renewal/scheduler.js";
+import { computeNextAttemptAt, computeRenewalDecision, isEscalated, type RenewalState } from "../renewal/scheduler.js";
 
 export interface RenewalStageDeps {
   invokePlugin: PluginInvoker;
@@ -92,8 +92,14 @@ export function buildRenewalStage(deps: RenewalStageDeps): NamedStage {
         // showing a stale "N failed attempt(s)" and the old error message
         // forever, even though the cert is now healthy -- found live,
         // right after such a manual recovery.
-        if (namesMatch && state.consecutiveFailures > 0) {
-          deps.writeRenewalState(WILDCARD_CERT_NAME, { lastSuccessAt: meta!.storedAt, consecutiveFailures: 0 });
+        const base: RenewalState =
+          namesMatch && state.consecutiveFailures > 0 ? { lastSuccessAt: meta!.storedAt, consecutiveFailures: 0 } : state;
+        // Keep the displayed next-attempt projection fresh (e.g. a cert just
+        // entered its renewal window) -- but only write when it actually
+        // changed, so the 60s timer tick doesn't rewrite the file forever.
+        const projected = computeNextAttemptAt({ now: now(), certName: WILDCARD_CERT_NAME, storedAt: meta?.storedAt, namesMatch, state: base });
+        if (base !== state || state.nextAttemptAt !== projected) {
+          deps.writeRenewalState(WILDCARD_CERT_NAME, { ...base, nextAttemptAt: projected });
         }
         return { ok: true };
       }
@@ -111,15 +117,27 @@ export function buildRenewalStage(deps: RenewalStageDeps): NamedStage {
       const zone = desiredState?.framework?.spec.domain as string | undefined;
       const result = await deps.invokePlugin(certIssuerId, "cert.ensure", { certName: WILDCARD_CERT_NAME, names, zone });
       const attemptedAt = now().toISOString();
+      // `nextAttemptAt` is computed from the *post-attempt* state so the
+      // display shows the next schedule, not the one just consumed. On
+      // success the cert was just (re)stored, so project from `attemptedAt`
+      // as the new storedAt rather than the stale pre-attempt meta.
       if (result.ok) {
-        deps.writeRenewalState(WILDCARD_CERT_NAME, { lastAttemptAt: attemptedAt, lastSuccessAt: attemptedAt, consecutiveFailures: 0 });
+        const successState: RenewalState = { lastAttemptAt: attemptedAt, lastSuccessAt: attemptedAt, consecutiveFailures: 0 };
+        deps.writeRenewalState(WILDCARD_CERT_NAME, {
+          ...successState,
+          nextAttemptAt: computeNextAttemptAt({ now: now(), certName: WILDCARD_CERT_NAME, storedAt: attemptedAt, namesMatch: true, state: successState }),
+        });
         deps.onCertChange?.();
       } else {
-        deps.writeRenewalState(WILDCARD_CERT_NAME, {
+        const failureState: RenewalState = {
           ...state,
           lastAttemptAt: attemptedAt,
           consecutiveFailures: state.consecutiveFailures + 1,
           lastError: result.error,
+        };
+        deps.writeRenewalState(WILDCARD_CERT_NAME, {
+          ...failureState,
+          nextAttemptAt: computeNextAttemptAt({ now: now(), certName: WILDCARD_CERT_NAME, storedAt: meta?.storedAt, namesMatch, state: failureState }),
         });
         // A failed renewal attempt is itself non-fatal to the reconcile --
         // the escalation check above already promoted this to `degraded`

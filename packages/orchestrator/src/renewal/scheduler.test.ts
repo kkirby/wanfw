@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeRenewalDecision, isEscalated, remainingDays, type RenewalState } from "./scheduler.js";
+import { computeNextAttemptAt, computeRenewalDecision, isEscalated, remainingDays, type RenewalState } from "./scheduler.js";
 
 const FRESH: RenewalState = { consecutiveFailures: 0 };
 
@@ -114,6 +114,66 @@ describe("renewal scheduler (§9, T4.6)", () => {
   it("remainingDays computes 90 minus the cert's age, undefined when never stored", () => {
     expect(remainingDays(new Date("2026-07-12T00:00:00Z"), undefined)).toBeUndefined();
     expect(remainingDays(new Date("2026-07-12T00:00:00Z"), "2026-07-02T00:00:00Z")).toBe(80);
+  });
+
+  describe("computeNextAttemptAt (displayed 'next attempt' projection)", () => {
+    const NOW = new Date("2026-07-12T00:00:00Z");
+
+    it("a never-attempted uncovered cert projects 'now' (eligible immediately)", () => {
+      expect(
+        computeNextAttemptAt({ now: NOW, certName: "wildcard", storedAt: undefined, namesMatch: false, state: FRESH }),
+      ).toBe(NOW.toISOString());
+    });
+
+    it("a failing cert projects lastAttemptAt plus the current backoff step (1h/4h/12h/24h, capped)", () => {
+      const lastAttemptAt = "2026-07-12T00:00:00Z";
+      const at = (failures: number) =>
+        computeNextAttemptAt({
+          now: NOW,
+          certName: "wildcard",
+          storedAt: undefined,
+          namesMatch: false,
+          state: { consecutiveFailures: failures, lastAttemptAt },
+        });
+      expect(at(1)).toBe("2026-07-12T01:00:00.000Z");
+      expect(at(2)).toBe("2026-07-12T04:00:00.000Z");
+      expect(at(3)).toBe("2026-07-12T12:00:00.000Z");
+      expect(at(4)).toBe("2026-07-13T00:00:00.000Z");
+      expect(at(10)).toBe("2026-07-13T00:00:00.000Z"); // capped at the daily step
+    });
+
+    it("a healthy cert far from expiry projects its renewal window start (storedAt + 60d)", () => {
+      const projected = computeNextAttemptAt({
+        now: NOW,
+        certName: "wildcard",
+        storedAt: "2026-07-01T00:00:00Z",
+        namesMatch: true,
+        state: FRESH,
+      });
+      expect(projected).toBe("2026-08-30T00:00:00.000Z");
+    });
+
+    it("an in-window paced cert projects lastAttemptAt + daily + per-name jitter, deterministically", () => {
+      const state: RenewalState = { consecutiveFailures: 0, lastAttemptAt: "2026-07-12T00:00:00Z" };
+      const input = { now: NOW, certName: "wildcard", storedAt: "2026-04-20T00:00:00Z", namesMatch: true, state };
+      const first = computeNextAttemptAt(input);
+      expect(first).toBe(computeNextAttemptAt(input)); // deterministic per name
+      const projectedMs = new Date(first).getTime();
+      const baseMs = new Date(state.lastAttemptAt!).getTime() + 24 * 3600_000;
+      expect(projectedMs).toBeGreaterThanOrEqual(baseMs);
+      expect(projectedMs).toBeLessThan(baseMs + 4 * 3600_000); // jitter spread
+    });
+
+    it("never projects a moment in the past (clamped to now)", () => {
+      const projected = computeNextAttemptAt({
+        now: NOW,
+        certName: "wildcard",
+        storedAt: "2026-01-01T00:00:00Z", // window start long past
+        namesMatch: true,
+        state: FRESH, // never attempted -> eligible since epoch
+      });
+      expect(projected).toBe(NOW.toISOString());
+    });
   });
 
   describe("isEscalated", () => {

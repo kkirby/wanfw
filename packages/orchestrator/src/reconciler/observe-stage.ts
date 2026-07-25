@@ -9,6 +9,7 @@ import type { DockerClient } from "../execute/docker-client.js";
 import type { PlanGraph } from "./plan-stage.js";
 import { WILDCARD_CERT_NAME } from "./plan-stage.js";
 import { CERT_LIFETIME_DAYS } from "../renewal/scheduler.js";
+import { gcPluginStatuses } from "../status/plugin-status.js";
 
 export interface ObserveStageDeps {
   store: StateStore;
@@ -38,6 +39,8 @@ export interface ServiceStatusDoc {
   phase: ServicePhase;
   endpoints: string[];
   certNotAfter: string | null;
+  /** The managed container's real name (e.g. `wanfw_<id>`), so tier1's logs/stats calls never guess the naming convention. Absent until a container exists. */
+  containerName?: string;
   lastError?: StageError;
   needsPersist?: { toVersion: number };
 }
@@ -135,6 +138,7 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
           phase: computeServicePhase(serviceId, gate, container?.state === "running", lastError),
           endpoints: hostname ? [hostname] : [],
           certNotAfter: projectCertNotAfter(hostname, certMeta),
+          ...(container ? { containerName: container.name } : {}),
           ...(lastError ? { lastError } : {}),
           ...(doc.needsPersist ? { needsPersist: doc.needsPersist } : {}),
         };
@@ -151,6 +155,12 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
           await rm(join(deps.statusDir, "services", file), { force: true });
         }
       }
+
+      // Same stale-projection lifecycle for wanfw_status/plugins/<id>.json
+      // (status.report docs): untrust triggers a reconcile, so GC'ing here
+      // needs no extra hook in the admin socket's untrust path.
+      const trustedIds = new Set(deps.store.listTrustRecords().filter((r) => !r.revoked_at).map((r) => r.plugin_id));
+      await gcPluginStatuses(deps.statusDir, trustedIds);
 
       return { ok: true };
     },

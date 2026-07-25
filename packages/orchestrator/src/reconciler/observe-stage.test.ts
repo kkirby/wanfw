@@ -93,6 +93,36 @@ describe("OBSERVE stage (T3.9)", () => {
     expect(docker.volumes.has("wanfw_kavita_config")).toBe(true); // volume data kept
   });
 
+  it("GCs plugin-status docs for plugins no longer trusted, keeping trusted ones (status.report projection lifecycle)", async () => {
+    const store = await makeStore();
+    const statusDir = await makeStatusDir();
+    const docker = new FakeDockerClient();
+
+    store.insertTrustRecord({
+      plugin_id: "still-trusted",
+      version: "0.1.0",
+      sha256: "abc",
+      granted_caps_json: "[]",
+      sig: "sig",
+      created_at: new Date().toISOString(),
+    });
+    const { writePluginStatus, listPluginStatuses } = await import("../status/plugin-status.js");
+    const statusOf = (pluginId: string) => ({
+      pluginId,
+      receivedAt: new Date().toISOString(),
+      status: { type: "deploy", phase: "ok" } as const,
+    });
+    await writePluginStatus(statusDir, statusOf("still-trusted"));
+    await writePluginStatus(statusDir, statusOf("untrusted-now"));
+
+    const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
+    const stage = buildObserveStage({ store, docker, statusDir });
+    await stage.run({ desiredState } as unknown as ReconcileRunContext);
+
+    const remaining = await listPluginStatuses(statusDir);
+    expect(remaining.map((d) => d.pluginId)).toEqual(["still-trusted"]);
+  });
+
   it("unlabeled bystander containers are never touched by GC", async () => {
     const store = await makeStore();
     const statusDir = await makeStatusDir();
@@ -141,6 +171,9 @@ describe("OBSERVE stage (T3.9)", () => {
     expect(doc.serviceId).toBe("kavita");
     expect(doc.endpoints).toEqual(["kavita.example.tld"]);
     expect(doc.certNotAfter).toBeNull();
+    // The real container name is surfaced so tier1's logs/stats calls never
+    // have to guess the wanfw_<id> naming convention.
+    expect(doc.containerName).toBe("wanfw_kavita");
   });
 
   it("projects certNotAfter from the wildcard cert's storedAt + 90 days when the service's hostname is covered", async () => {

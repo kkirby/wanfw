@@ -7,18 +7,23 @@ import { listStagedBundles } from "./trust/index.js";
 import { validateDraftDocument, type ComposedSchema } from "./composed-schema/index.js";
 import type { GateSnapshotHolder } from "./reconciler/index.js";
 import { listSecrets } from "./secrets/store.js";
-import { listCerts } from "./certs/store.js";
+import { clearRenewalBackoff, listCerts } from "./certs/store.js";
+import { listPluginStatuses, readPluginStatus } from "./status/plugin-status.js";
+import { WILDCARD_CERT_NAME } from "./reconciler/plan-stage.js";
 import type { AuditLog } from "./audit-log.js";
 import type { DockerClient } from "./execute/docker-client.js";
 import type { PluginConnectionHolder } from "./admin-socket.js";
 import { runDoctorChecks } from "./doctor.js";
 
 /**
- * Status socket (§2.2): read-only, pure validation, and a nudge. Zero
- * mutating endpoints. This fixed route set is the enforcement surface for
- * invariant #4 -- the allowlist test in status-socket.test.ts must stay
- * green forever; do not add routes here without updating that test's
- * intent, and never add a route that mutates state.
+ * Status socket (§2.2): read-only, pure validation, and two nudge-class
+ * triggers (`POST /nudge` and `POST /certs/:name/force-retry` -- the latter
+ * clears cert-renewal retry bookkeeping and triggers a reconcile, and
+ * performs no other mutation; see docs/t6-decisions.md for why that stays
+ * within invariant #4's spirit). No other route may mutate state. This
+ * fixed route set is the enforcement surface for invariant #4 -- the
+ * allowlist test in status-socket.test.ts must stay green forever; do not
+ * add routes here without updating that test's intent.
  *
  * Plugin trust/grant reads live here too (not only on admin.sock): tier1
  * has zero network path to admin.sock (container-private, no shared
@@ -30,6 +35,8 @@ export const STATUS_SOCKET_ROUTE_ALLOWLIST: ReadonlyArray<{ method: string; path
   { method: "GET", path: "/status" },
   { method: "GET", path: "/status/services" },
   { method: "GET", path: "/status/services/:id" },
+  { method: "GET", path: "/status/plugins" },
+  { method: "GET", path: "/status/plugins/:id" },
   { method: "GET", path: "/schema" },
   { method: "GET", path: "/approvals/pending" },
   { method: "POST", path: "/validate" },
@@ -40,10 +47,13 @@ export const STATUS_SOCKET_ROUTE_ALLOWLIST: ReadonlyArray<{ method: string; path
   { method: "GET", path: "/plans/:id" },
   { method: "GET", path: "/secrets" },
   { method: "GET", path: "/certs" },
+  { method: "POST", path: "/certs/:name/force-retry" },
   { method: "GET", path: "/framework" },
   { method: "GET", path: "/operator-info" },
   { method: "GET", path: "/audit" },
   { method: "GET", path: "/doctor" },
+  { method: "GET", path: "/containers/:name/logs" },
+  { method: "GET", path: "/containers/:name/stats" },
 ];
 
 export interface NudgeState {
@@ -74,6 +84,8 @@ export function buildStatusSocketRouter(
     dockerSocketPath?: string;
     probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
     onNudge?: () => void;
+    /** Fired after POST /certs/:name/force-retry clears the renewal backoff -- main.ts wires this to its own reconcile-trigger source, same pattern as onNudge. */
+    onCertForceRetry?: () => void;
   },
 ): JsonUdsRouter {
   const router = new JsonUdsRouter();
@@ -108,6 +120,24 @@ export function buildStatusSocketRouter(
     } catch {
       return { status: 404, body: { error: "not_found", message: `no service '${params.id}'` } };
     }
+  });
+
+  // Per-plugin-type status contract docs (status.report host API) -- same
+  // read-the-status-dir pattern as /status/services just above.
+  router.register("GET", "/status/plugins", async () => {
+    if (!extra?.statusDir) return { status: 200, body: { plugins: [] } };
+    return { status: 200, body: { plugins: await listPluginStatuses(extra.statusDir) } };
+  });
+
+  router.register("GET", "/status/plugins/:id", async ({ params }) => {
+    if (!extra?.statusDir) {
+      return { status: 404, body: { error: "not_found", message: `no plugin status for '${params.id}'` } };
+    }
+    const doc = await readPluginStatus(extra.statusDir, params.id!);
+    if (!doc) {
+      return { status: 404, body: { error: "not_found", message: `no plugin status for '${params.id}'` } };
+    }
+    return { status: 200, body: doc };
   });
 
   router.register("GET", "/schema", async () => {
@@ -202,6 +232,25 @@ export function buildStatusSocketRouter(
     return { status: 200, body: { certs: listCerts(extra.certsDir) } };
   });
 
+  // Nudge-class trigger, the socket's second deliberate POST (see the file
+  // docblock and docs/t6-decisions.md): clears the named cert's renewal
+  // retry bookkeeping so the next reconcile attempts immediately, then
+  // triggers that reconcile. Only known cert names (or the wildcard name,
+  // which covers "issuance has always failed and no cert dir exists yet")
+  // are accepted -- never writes state for arbitrary names.
+  router.register("POST", "/certs/:name/force-retry", async ({ params }) => {
+    if (!extra?.certsDir) return { status: 503, body: { error: "unavailable", message: "cert store not wired" } };
+    const name = params.name!;
+    const known = listCerts(extra.certsDir).some((c) => c.name === name) || name === WILDCARD_CERT_NAME;
+    if (!known) {
+      return { status: 404, body: { error: "not_found", message: `no cert '${name}'` } };
+    }
+    clearRenewalBackoff(extra.certsDir, name);
+    extra.auditLog?.append({ type: "cert.force-retry", details: { name } });
+    extra.onCertForceRetry?.();
+    return { status: 202, body: { acknowledged: true, cert: name } };
+  });
+
   // Read-only mirror of the admin socket's framework doc (T5.3,
   // docs/t5.3-decisions.md) -- tier1's setup page and dashboard need to
   // read it (operator instructions, domain, roles), but tier1 has no path
@@ -258,6 +307,29 @@ export function buildStatusSocketRouter(
         : undefined,
     });
     return { status: 200, body: { checks } };
+  });
+
+  // Read-only container observability (docs/t6-decisions.md decision 3):
+  // names resolve through findManagedContainerByName's wanfw.managed=true
+  // label filter, so unmanaged bystanders are structurally invisible -- an
+  // arbitrary name 404s and no code path hands it to the Docker API.
+  router.register("GET", "/containers/:name/logs", async ({ params, req }) => {
+    if (!extra?.docker) return { status: 503, body: { error: "unavailable", message: "docker not wired" } };
+    const info = await extra.docker.findManagedContainerByName(params.name!);
+    if (!info) return { status: 404, body: { error: "not_found", message: `no managed container '${params.name}'` } };
+    const url = new URL(req.url ?? "/", "http://unix");
+    const requestedTail = Number(url.searchParams.get("tail") ?? "200");
+    const tail = Number.isFinite(requestedTail) ? Math.min(Math.max(Math.trunc(requestedTail), 1), 1000) : 200;
+    const logs = await extra.docker.containerLogs(info.id, tail);
+    return { status: 200, body: { name: params.name, tail, logs } };
+  });
+
+  router.register("GET", "/containers/:name/stats", async ({ params }) => {
+    if (!extra?.docker) return { status: 503, body: { error: "unavailable", message: "docker not wired" } };
+    const info = await extra.docker.findManagedContainerByName(params.name!);
+    if (!info) return { status: 404, body: { error: "not_found", message: `no managed container '${params.name}'` } };
+    const stats = await extra.docker.containerStats(info.id);
+    return { status: 200, body: { name: params.name, state: info.state, stats } };
   });
 
   return router;

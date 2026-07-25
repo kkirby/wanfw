@@ -8,6 +8,7 @@ import { buildHostApiDispatcher, CapabilityError } from "./dispatcher.js";
 import type { FrameworkRolesHolder } from "../reconciler/core-stages.js";
 import type { PluginInvoker, PluginInvokeResult } from "../reconciler/plan-stage.js";
 import { currentCertPaths } from "../certs/store.js";
+import type { PluginStatusDoc } from "@wanfw/core-schemas";
 
 describe("buildHostApiDispatcher", () => {
   const dirs: string[] = [];
@@ -22,6 +23,7 @@ describe("buildHostApiDispatcher", () => {
     roles?: Record<string, string>;
     pluginInvoker?: PluginInvoker;
     probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
+    writePluginStatus?: (doc: PluginStatusDoc) => Promise<void>;
   }) {
     const dir = mkdtempSync(join(tmpdir(), "wanfw-hostapi-"));
     dirs.push(dir);
@@ -44,6 +46,7 @@ describe("buildHostApiDispatcher", () => {
       rolesHolder,
       pluginInvoker,
       probeNetwork: options?.probeNetwork,
+      writePluginStatus: options?.writePluginStatus,
     });
     return { dispatch, store, secretsDir, certsDir, bundlesDir, rolesHolder };
   }
@@ -503,6 +506,76 @@ describe("buildHostApiDispatcher", () => {
 
       const res = await dispatch({ invocationId: "i1", pluginId: "network-macvlan", method: "net.probeNetwork", args: { mode: "macvlan", parent: "eth0" } });
       expect(res).toEqual({ ok: false, reason: "network probing is unavailable in this environment" });
+    });
+  });
+
+  describe("status.report (per-plugin-type status contract, structural check like ipam.*)", () => {
+    it("stores an orchestrator-stamped doc for a valid report of a declared type", async () => {
+      const written: PluginStatusDoc[] = [];
+      const { dispatch, store, bundlesDir } = freshDispatcher({
+        writePluginStatus: async (doc) => void written.push(doc),
+      });
+      trustAsType(store, bundlesDir, "cert-letsencrypt-dns01", ["cert-issuer"]);
+
+      const status = { type: "cert-issuer", phase: "working", currentStep: "dns-propagation", certName: "wildcard" };
+      const res = await dispatch({ invocationId: "i1", pluginId: "cert-letsencrypt-dns01", method: "status.report", args: { status } });
+      expect(res).toEqual({});
+      expect(written).toHaveLength(1);
+      expect(written[0]!.pluginId).toBe("cert-letsencrypt-dns01");
+      expect(new Date(written[0]!.receivedAt).getTime()).not.toBeNaN();
+      expect(written[0]!.status).toEqual(status);
+    });
+
+    it("denies a report whose type the plugin's own manifest does not declare", async () => {
+      const { dispatch, store, bundlesDir } = freshDispatcher({ writePluginStatus: async () => {} });
+      trustAsType(store, bundlesDir, "deploy-docker", ["deploy"]);
+
+      await expect(
+        dispatch({ invocationId: "i1", pluginId: "deploy-docker", method: "status.report", args: { status: { type: "cert-issuer", phase: "idle" } } }),
+      ).rejects.toThrow(CapabilityError);
+    });
+
+    it("denies an untrusted plugin entirely", async () => {
+      const { dispatch } = freshDispatcher({ writePluginStatus: async () => {} });
+      await expect(
+        dispatch({ invocationId: "i1", pluginId: "who-dis", method: "status.report", args: { status: { type: "deploy", phase: "idle" } } }),
+      ).rejects.toThrow(CapabilityError);
+    });
+
+    it("rejects a malformed shape (bad phase) with ajv detail in the message", async () => {
+      const { dispatch, store, bundlesDir } = freshDispatcher({ writePluginStatus: async () => {} });
+      trustAsType(store, bundlesDir, "cert-letsencrypt-dns01", ["cert-issuer"]);
+
+      await expect(
+        dispatch({ invocationId: "i1", pluginId: "cert-letsencrypt-dns01", method: "status.report", args: { status: { type: "cert-issuer", phase: "exploding" } } }),
+      ).rejects.toThrow(/invalid cert-issuer status shape/);
+    });
+
+    it("rejects smuggled pluginId/receivedAt fields via additionalProperties", async () => {
+      const written: PluginStatusDoc[] = [];
+      const { dispatch, store, bundlesDir } = freshDispatcher({
+        writePluginStatus: async (doc) => void written.push(doc),
+      });
+      trustAsType(store, bundlesDir, "cert-letsencrypt-dns01", ["cert-issuer"]);
+
+      await expect(
+        dispatch({
+          invocationId: "i1",
+          pluginId: "cert-letsencrypt-dns01",
+          method: "status.report",
+          args: { status: { type: "cert-issuer", phase: "idle", pluginId: "someone-else" } },
+        }),
+      ).rejects.toThrow(CapabilityError);
+      expect(written).toHaveLength(0);
+    });
+
+    it("does not throw when no writePluginStatus dep was injected (optional-dep default)", async () => {
+      const { dispatch, store, bundlesDir } = freshDispatcher();
+      trustAsType(store, bundlesDir, "deploy-docker", ["deploy"]);
+
+      await expect(
+        dispatch({ invocationId: "i1", pluginId: "deploy-docker", method: "status.report", args: { status: { type: "deploy", phase: "ok" } } }),
+      ).resolves.toEqual({});
     });
   });
 });

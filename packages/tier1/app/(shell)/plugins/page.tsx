@@ -1,20 +1,62 @@
-import { Alert, Badge, Button, Card, Code, Group, Stack, Table, TableTbody, TableTd, TableTh, TableThead, TableTr, Text, Title } from "@mantine/core";
+import { Alert, Badge, Button, Card, Code, Group, Stack, Table, TableTbody, TableTd, TableTh, TableThead, TableTr, Text, Title, Tooltip } from "@mantine/core";
 import Link from "next/link";
-import { listPendingPlugins, listTrustedPlugins } from "../../../lib/orch";
+import { listPendingPlugins, listPluginStatuses, listTrustedPlugins, type PluginStatusDoc } from "../../../lib/orch";
 import { UploadForm } from "./upload-form";
 
 export const dynamic = "force-dynamic";
 
+const STATUS_PHASE_COLOR: Record<string, string> = {
+  ok: "green",
+  working: "blue",
+  error: "red",
+  idle: "gray",
+};
+
+/** Per-plugin-type status contract badge: phase + the most useful per-type detail, rendered defensively since the types are hand-duplicated. */
+function PluginStatusCell({ doc }: { doc?: PluginStatusDoc }) {
+  if (!doc) {
+    return (
+      <Text size="sm" c="dimmed">
+        no status reported
+      </Text>
+    );
+  }
+  const { status } = doc;
+  const detail =
+    status.currentStep ??
+    (status.lastOperation ? `${status.lastOperation.action} ${status.lastOperation.recordName}` : undefined) ??
+    status.lastPlanServiceId ??
+    status.mode ??
+    (status.lastReloadOk !== undefined ? (status.lastReloadOk ? "reload ok" : "reload failed") : undefined);
+  return (
+    <Group gap={6}>
+      <Tooltip label={`reported ${new Date(doc.receivedAt).toLocaleString()}`}>
+        <Badge color={STATUS_PHASE_COLOR[status.phase] ?? "gray"} variant="light">
+          {status.phase}
+          {detail ? `: ${detail}` : ""}
+        </Badge>
+      </Tooltip>
+      {status.message && (
+        <Text size="xs" c="dimmed">
+          {status.message}
+        </Text>
+      )}
+    </Group>
+  );
+}
+
 export default async function PluginsPage() {
   let trusted: Awaited<ReturnType<typeof listTrustedPlugins>> = [];
   let pending: Awaited<ReturnType<typeof listPendingPlugins>> = [];
+  let statuses: PluginStatusDoc[] = [];
   let error: string | null = null;
 
   try {
-    [trusted, pending] = await Promise.all([listTrustedPlugins(), listPendingPlugins()]);
+    [trusted, pending, statuses] = await Promise.all([listTrustedPlugins(), listPendingPlugins(), listPluginStatuses()]);
   } catch (err) {
     error = `could not reach the orchestrator: ${(err as Error).message}`;
   }
+  const statusById = new Map(statuses.map((s) => [s.pluginId, s]));
 
   return (
     <Stack>
@@ -39,6 +81,7 @@ export default async function PluginsPage() {
               <TableTr>
                 <TableTh>Plugin</TableTh>
                 <TableTh>Version</TableTh>
+                <TableTh>Status</TableTh>
                 <TableTh>Hash</TableTh>
                 <TableTh>Granted capabilities</TableTh>
                 <TableTh />
@@ -51,6 +94,9 @@ export default async function PluginsPage() {
                   <TableTr key={`${t.plugin_id}@${t.version}`}>
                     <TableTd>{t.plugin_id}</TableTd>
                     <TableTd>{t.version}</TableTd>
+                    <TableTd>
+                      <PluginStatusCell doc={statusById.get(t.plugin_id)} />
+                    </TableTd>
                     <TableTd>
                       <Code>{t.sha256.slice(0, 12)}…</Code>
                     </TableTd>

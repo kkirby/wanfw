@@ -67,6 +67,10 @@ export async function invokePluginForTest<TInput, TOutput>(
       record("logEmit", [level, msg, fields]);
       guard("logEmit");
     },
+    statusReport: async (status: unknown) => {
+      record("statusReport", [status]);
+      guard("statusReport");
+    },
   } as unknown as HostApiClient;
 
   try {

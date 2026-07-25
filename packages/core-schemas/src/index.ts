@@ -6,4 +6,5 @@ export * from "./projection.js";
 export * from "./schemas.js";
 export * from "./validators.js";
 export * from "./manifest.js";
+export * from "./plugin-status.js";
 export * from "./bundle-hash.js";

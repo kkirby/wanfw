@@ -80,6 +80,35 @@ Task handlers receive a `HostApiClient` (`packages/plugin-sdk/src/host-client.ts
 
 Do not attempt to import `dockerode`, `node:net` against the Docker socket, or anything else that reaches Docker directly -- the pluginhost container has no socket to reach (ADR-3); it will simply fail, by design, not as a bug to work around.
 
+### 4.1 `status.report` — the per-plugin-type status contract
+
+Every plugin type has a typed status shape (`PLUGIN_STATUS_SCHEMAS` in
+`packages/core-schemas/src/plugin-status.ts`, one JSON Schema per type under
+`src/schemas/plugin-status/`). Reporting is **baseline** -- no capability
+grant, no manifest entry -- via the SDK:
+
+```ts
+await host.statusReport({ type: "cert-issuer", phase: "working", currentStep: "dns-propagation" });
+```
+
+Rules, enforced server-side (see `docs/t6-decisions.md` decision 2):
+
+- The report's `type` must be one your own trusted manifest declares -- a
+  `deploy` plugin cannot report as a `cert-issuer`.
+- The shape must validate against that type's schema
+  (`additionalProperties: false` -- unknown fields are rejected, including
+  attempts to set `pluginId`/`receivedAt`, which the orchestrator stamps
+  itself).
+- The latest report per plugin is stored at
+  `wanfw_status/plugins/<id>.json`, served read-only at
+  `GET /status/plugins`, and shown on tier1's Plugins page. It's a
+  projection: untrusting a plugin garbage-collects its status doc.
+
+Report at meaningful step boundaries, not in tight loops -- and treat it as
+fire-and-forget: a failed status report must never fail your task (the
+built-in cert-letsencrypt-dns01's `report()` wrapper is the reference
+pattern).
+
 ## 5. Build and packaging
 
 Built-ins are compiled at image-build time and copied into the pluginhost image's `builtins/` directory (see `deploy/pluginhost.Dockerfile`) -- no `npm install` happens inside the running container, ever. Third-party plugins are distributed as a `.tar` of a directory containing (at minimum) `manifest.json` and the compiled `entrypoint` file plus any compiled siblings it imports -- no `node_modules`. If your plugin needs a third-party npm dependency, bundle it (esbuild, or similar) into a single compiled file at your own build step; don't ship a `package.json` expecting the pluginhost to install anything.

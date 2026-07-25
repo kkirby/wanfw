@@ -27,8 +27,10 @@ export interface RenewalState {
   lastAttemptAt?: string;
   lastSuccessAt?: string;
   consecutiveFailures: number;
-  /** The real error from the most recent failed renewal attempt, so an operator can see *why* it's retrying, not just that it is. Structurally mirrors certs/store.ts's own RenewalState (the two aren't unified into one shared type, so keep them in sync). */
+  /** The real error from the most recent failed renewal attempt, so an operator can see *why* it's retrying, not just that it is. */
   lastError?: { code: string; message: string };
+  /** Derived projection of the backoff/pace schedule (`computeNextAttemptAt`), persisted purely for display -- recomputed by the RENEWAL stage on every pass and never load-bearing for the due-ness decision itself. */
+  nextAttemptAt?: string;
 }
 
 export const INITIAL_RENEWAL_STATE: RenewalState = { consecutiveFailures: 0 };
@@ -54,14 +56,18 @@ function jitterMs(certName: string): number {
   return hash % JITTER_SPREAD_MS;
 }
 
-function dueByBackoffOrPace(now: Date, state: RenewalState, paceMs: number): boolean {
-  if (!state.lastAttemptAt) return true;
-  const elapsed = now.getTime() - new Date(state.lastAttemptAt).getTime();
+/** Earliest instant (epoch ms) an attempt becomes eligible under failure backoff or routine pacing; may be in the past ("eligible now"). The single source of truth both the due-ness decision and the displayed `nextAttemptAt` derive from. */
+function nextEligibleAtMs(state: RenewalState, paceMs: number): number {
+  if (!state.lastAttemptAt) return 0;
+  const last = new Date(state.lastAttemptAt).getTime();
   if (state.consecutiveFailures > 0) {
-    const step = BACKOFF_STEPS_MS[Math.min(state.consecutiveFailures - 1, BACKOFF_STEPS_MS.length - 1)]!;
-    return elapsed >= step;
+    return last + BACKOFF_STEPS_MS[Math.min(state.consecutiveFailures - 1, BACKOFF_STEPS_MS.length - 1)]!;
   }
-  return elapsed >= paceMs;
+  return last + paceMs;
+}
+
+function dueByBackoffOrPace(now: Date, state: RenewalState, paceMs: number): boolean {
+  return now.getTime() >= nextEligibleAtMs(state, paceMs);
 }
 
 /** Remaining days on the currently stored generation, or undefined if none has ever been stored. */
@@ -98,6 +104,24 @@ export function computeRenewalDecision(input: RenewalDecisionInput): RenewalDeci
   const paceMs = DAILY_MS + jitterMs(certName);
   if (!dueByBackoffOrPace(now, state, paceMs)) return { due: false, reason: "backoff" };
   return { due: true, reason: "renewal-window" };
+}
+
+/**
+ * Projects when the next renewal attempt will actually happen, for display
+ * (tier1 /certs "next attempt"). Healthy + far from expiry -> the renewal
+ * window's start (storedAt + 60d); failing -> lastAttemptAt + the current
+ * backoff step; in-window and paced -> lastAttemptAt + daily + jitter.
+ * Clamped to `now` so it never displays a moment in the past. Same inputs
+ * as `computeRenewalDecision`, same purity/clock-injection contract.
+ */
+export function computeNextAttemptAt(input: RenewalDecisionInput): string {
+  const { now, certName, storedAt, namesMatch, state } = input;
+  if (!storedAt || !namesMatch) {
+    return new Date(Math.max(now.getTime(), nextEligibleAtMs(state, 0))).toISOString();
+  }
+  const windowStartMs = new Date(storedAt).getTime() + (CERT_LIFETIME_DAYS - RENEW_WITHIN_DAYS) * 86_400_000;
+  const eligibleMs = nextEligibleAtMs(state, DAILY_MS + jitterMs(certName));
+  return new Date(Math.max(now.getTime(), windowStartMs, eligibleMs)).toISOString();
 }
 
 /** True once the currently *served* cert (regardless of whether a renewal is in flight or backing off) has fewer than ESCALATE_WITHIN_DAYS left -- or never existed at all while names are required. */
