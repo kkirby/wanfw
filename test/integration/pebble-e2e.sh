@@ -179,7 +179,13 @@ else
 fi
 
 echo "==> [6/6] The per-service cert the wildcard replaced is marked unused (not renewed, deleted after 7 days)"
-STATUS=$(./wanfwctl cert list --json 2>/dev/null | json_field "b => (b.certs.find(c => c.name === 'svc-echo') || {renewal: {}}).renewal.unreferencedSince" || true)
+# Marked by the renewal job's next pass (it runs every 60s).
+STATUS=""
+for _ in $(seq 1 90); do
+  STATUS=$(./wanfwctl cert list --json 2>/dev/null | json_field "b => (b.certs.find(c => c.name === 'svc-echo') || {renewal: {}}).renewal.unreferencedSince" || true)
+  [ -n "$STATUS" ] && break
+  sleep 1
+done
 if [ -n "$STATUS" ] && [ "$(cert_generation svc-echo)" = "$ECHO_GEN_BEFORE" ]; then
   pass "svc-echo marked unreferenced since $STATUS and not re-issued"
 else
