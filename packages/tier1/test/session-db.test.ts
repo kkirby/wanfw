@@ -77,4 +77,11 @@ describe("session-db", () => {
     resetLoginAttempts(ip);
     expect(checkAndRecordLoginAttempt(ip).allowed).toBe(true);
   });
+
+  it("a global ceiling limits guessing even when the client rotates its x-forwarded-for on every attempt", async () => {
+    const { checkAndRecordLoginAttempt } = await freshDb();
+    let allowed = 0;
+    for (let i = 0; i < 100; i++) if (checkAndRecordLoginAttempt(`10.0.0.${i}`).allowed) allowed++;
+    expect(allowed).toBe(30);
+  });
 });

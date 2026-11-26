@@ -1,11 +1,12 @@
 import "@mantine/core/styles.css";
+import "@mantine/notifications/styles.css";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { ColorSchemeScript } from "@mantine/core";
 import { Providers } from "./providers";
 
 export const metadata: Metadata = {
-  title: "wanfw",
+  title: { default: "wanfw", template: "%s" },
   description: "wanfw control plane",
 };
 

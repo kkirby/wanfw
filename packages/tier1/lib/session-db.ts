@@ -89,7 +89,22 @@ export function deleteSession(sessionId: string): void {
 }
 
 /** Sliding-window login rate limit, persisted so it survives process restarts. */
+/**
+ * Login attempts are limited per client AND globally. The per-client key
+ * comes from x-forwarded-for, which nothing in front of tier1 sets -- the
+ * client can send any value -- so on its own a guesser rotating that header
+ * would never be limited. The global ceiling bounds the total guessing
+ * rate regardless (a single-admin LAN UI never needs more).
+ */
+const GLOBAL_KEY = "*";
+const GLOBAL_MAX_ATTEMPTS = 30;
+
 export function checkAndRecordLoginAttempt(ip: string): { allowed: boolean } {
+  if (!recordAttempt(GLOBAL_KEY, GLOBAL_MAX_ATTEMPTS)) return { allowed: false };
+  return { allowed: recordAttempt(ip, RATE_LIMIT_MAX_ATTEMPTS) };
+}
+
+function recordAttempt(ip: string, maxAttempts: number): boolean {
   const now = Date.now();
   const row = db().prepare("SELECT count, window_started_at FROM login_attempts WHERE ip = ?").get(ip) as
     | { count: number; window_started_at: string }
@@ -100,15 +115,15 @@ export function checkAndRecordLoginAttempt(ip: string): { allowed: boolean } {
       `INSERT INTO login_attempts (ip, count, window_started_at) VALUES (?, 1, ?)
        ON CONFLICT(ip) DO UPDATE SET count = 1, window_started_at = excluded.window_started_at`,
     ).run(ip, new Date(now).toISOString());
-    return { allowed: true };
+    return true;
   }
 
-  if (row.count >= RATE_LIMIT_MAX_ATTEMPTS) {
-    return { allowed: false };
+  if (row.count >= maxAttempts) {
+    return false;
   }
 
   db().prepare("UPDATE login_attempts SET count = count + 1 WHERE ip = ?").run(ip);
-  return { allowed: true };
+  return true;
 }
 
 export function resetLoginAttempts(ip: string): void {

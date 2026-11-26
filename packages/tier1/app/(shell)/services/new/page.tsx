@@ -1,13 +1,15 @@
 import { Alert, Stack, Title } from "@mantine/core";
-import { getComposedSchema } from "../../../../lib/orch";
+import { getComposedSchema, getFramework } from "../../../../lib/orch";
 import { buildFieldTree } from "../../../../lib/schema-form/build-field-tree";
 import type { JsonSchemaLike } from "../../../../lib/schema-form/types";
-import { ServiceFormClient } from "../service-form-client";
+import { NewService } from "./new-service";
 
 export const dynamic = "force-dynamic";
 
+export const metadata = { title: "Add service · wanfw" };
+
 export default async function NewServicePage() {
-  const composed = await getComposedSchema();
+  const [composed, framework] = await Promise.all([getComposedSchema().catch(() => undefined), getFramework().catch(() => undefined)]);
   if (!composed) {
     return (
       <Stack>
@@ -38,7 +40,7 @@ export default async function NewServicePage() {
   return (
     <Stack>
       <Title order={2}>Add service</Title>
-      <ServiceFormClient fields={fields} initialSpec={{}} />
+      <NewService fields={fields} domain={framework?.domain ?? "example.com"} />
     </Stack>
   );
 }

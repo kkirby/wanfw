@@ -3,9 +3,10 @@ import Link from "next/link";
 import { listServiceStatuses, type ServiceStatusDoc } from "../../../lib/orch";
 import { listServiceIds, readServiceDoc } from "../../../lib/desired-write";
 import { PHASE_COLOR, StageErrorAlert, UnreachableAlert } from "../../../components/error-alert/ErrorAlert";
-import { LogsModal } from "./logs-modal";
 
 export const dynamic = "force-dynamic";
+
+export const metadata = { title: "Services · wanfw" };
 
 export default async function ServicesPage() {
   let error: string | null = null;
@@ -55,7 +56,7 @@ export default async function ServicesPage() {
       <Card withBorder padding="lg">
         {rows.length === 0 ? (
           <Text c="dimmed" size="sm">
-            No services yet.
+            No services yet. Add one -- there are templates for Jellyfin, Kavita and Plex.
           </Text>
         ) : (
           <Table>
@@ -72,7 +73,7 @@ export default async function ServicesPage() {
               {rows.map((row) => (
                 <TableTr key={row.id}>
                   <TableTd>
-                    {row.displayName ?? row.id}
+                    <Link href={`/services/${row.id}`}>{row.displayName ?? row.id}</Link>
                     {row.needsPersist && (
                       <Badge ml={6} size="xs" color="grape" title="Schema migrated in memory; edit and re-save to persist">
                         needs persist
@@ -87,12 +88,9 @@ export default async function ServicesPage() {
                     {row.certNotAfter ? new Date(row.certNotAfter).toLocaleDateString() : "—"}
                   </TableTd>
                   <TableTd>
-                    <Group gap="xs" wrap="nowrap">
-                      <Button component={Link} href={`/services/${row.id}`} variant="light" size="xs">
-                        Edit
-                      </Button>
-                      <LogsModal containerName={row.containerName} />
-                    </Group>
+                    <Button component={Link} href={`/services/${row.id}`} variant="light" size="xs">
+                      Open
+                    </Button>
                   </TableTd>
                 </TableTr>
               ))}

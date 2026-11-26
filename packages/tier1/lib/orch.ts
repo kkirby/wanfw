@@ -27,9 +27,16 @@ export function orchRequest(method: string, path: string, body?: unknown): Promi
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
         res.on("end", () => {
           const raw = Buffer.concat(chunks).toString("utf8");
-          resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : undefined });
+          // A non-JSON body used to throw inside this event handler -- an
+          // uncaught exception instead of a rejected request.
+          try {
+            resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : undefined });
+          } catch {
+            reject(new Error(`orchestrator returned a non-JSON response (HTTP ${res.statusCode ?? 0})`));
+          }
         });
       },
     );
@@ -42,6 +49,72 @@ export function orchRequest(method: string, path: string, body?: unknown): Promi
 
 export async function getFrameworkStatus(): Promise<OrchRequestResult> {
   return orchRequest("GET", "/status");
+}
+
+export interface StageError {
+  stage: string;
+  plugin?: string;
+  message: string;
+}
+
+export interface FrameworkStatus {
+  phase: "pending-init" | "reconciling" | "live" | "degraded" | "error";
+  /** Heartbeat time (proves the orchestrator is alive), not the last reconcile. */
+  ts: string;
+  version: string;
+  lastError?: StageError;
+  lastRunAt?: string;
+  lastSuccessAt?: string;
+  runCount?: number;
+  lastTrigger?: string;
+  serviceErrorCount?: number;
+}
+
+/** Where the proxy is reachable (the orchestrator's exposure.json). */
+export interface ExposureStatus {
+  provider: string | null;
+  driver: string | null;
+  parent?: string;
+  subnet?: string;
+  plannedIp?: string;
+  actualIp?: string;
+  pinned: boolean;
+  mac?: string;
+  hostPorts: number[];
+  proxyState: string | null;
+  forwardInstructions: string[];
+  problems: string[];
+  observedAt: string;
+}
+
+export async function getExposure(): Promise<ExposureStatus | undefined> {
+  const res = await orchRequest("GET", "/status/exposure");
+  return res.status === 200 ? (res.body as ExposureStatus) : undefined;
+}
+
+export interface RunStep {
+  step: string;
+  ts: string;
+  result: unknown;
+}
+
+export interface RunSummary {
+  phase: FrameworkStatus["phase"];
+  startedAt: string;
+  completedAt: string;
+  runCount: number;
+  triggers: string[];
+  lastError?: StageError;
+  serviceErrors: Array<StageError & { serviceId: string }>;
+  stageDurationsMs: Record<string, number>;
+  executedPlanId?: string;
+  steps: RunStep[];
+}
+
+/** Recent reconcile runs, newest first, with their journaled steps. */
+export async function listRuns(limit = 10): Promise<RunSummary[]> {
+  const res = await orchRequest("GET", `/status/runs?limit=${limit}`);
+  return ((res.body as { runs?: RunSummary[] } | undefined)?.runs) ?? [];
 }
 
 export interface TrustRecord {
@@ -115,8 +188,11 @@ export interface ServiceStatusDoc {
   endpoints: string[];
   certNotAfter: string | null;
   containerName?: string;
-  lastError?: { stage: string; plugin?: string; message: string };
+  container?: { name: string; state: string; health?: string; restartCount: number; exitCode?: number; startedAt?: string; image: string };
+  cert?: { name?: string; source: "preferred" | "fallback" | "internal"; preferred?: string; notAfter?: string; renewalError?: string; nextAttemptAt?: string };
+  lastError?: StageError;
   needsPersist?: { toVersion: number };
+  observedAt?: string;
 }
 
 export async function listServiceStatuses(): Promise<ServiceStatusDoc[]> {
@@ -136,6 +212,10 @@ export interface GatedPlan {
   projectionHash: string;
   humanRendering: string;
   approved: boolean;
+  /** Unmissable warnings for grants equivalent to root on the host (ADR-4) -- always shown before the approve command. */
+  banners?: string[];
+  /** Carried over from an earlier run (the service failed before being re-gated this run). */
+  stale?: boolean;
 }
 
 /** Pending/approved powerful plans (GATE, T3.7) -- read-only here; approval is CLI-only (ADR-6), never a tier1 button. */
@@ -158,6 +238,8 @@ export async function listSecrets(): Promise<SecretListEntry[]> {
 export interface CertMeta {
   names: string[];
   storedAt: string;
+  /** Real expiry (recorded from the certificate itself). */
+  notAfter?: string;
   [key: string]: unknown;
 }
 
@@ -167,6 +249,8 @@ export interface RenewalState {
   consecutiveFailures: number;
   lastError?: { code: string; message: string };
   nextAttemptAt?: string;
+  /** Nothing requires or serves this cert anymore; it's deleted 7 days after this. */
+  unreferencedSince?: string;
 }
 
 export interface CertListEntry {

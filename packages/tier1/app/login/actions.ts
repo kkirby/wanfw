@@ -18,10 +18,10 @@ export interface LoginActionState {
 export async function loginAction(_prevState: LoginActionState, formData: FormData): Promise<LoginActionState> {
   const password = String(formData.get("password") ?? "");
   const headerList = await headers();
-  // x-forwarded-for is only trustworthy behind a controlled reverse proxy;
-  // v1 has no such proxy in front of tier1 (ADR-7: LAN/VPN-only), so the
-  // remote address as seen by Next.js is what we rate-limit on.
-  const ip = headerList.get("x-forwarded-for") ?? "unknown";
+  // x-forwarded-for is client-controlled here (nothing in front of tier1
+  // sets it), so it only buckets well-behaved clients; the global ceiling in
+  // checkAndRecordLoginAttempt is what actually bounds guessing.
+  const ip = headerList.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
 
   const { allowed } = checkAndRecordLoginAttempt(ip);
   if (!allowed) {

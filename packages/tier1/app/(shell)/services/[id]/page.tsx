@@ -1,34 +1,35 @@
-import { Alert, Badge, Card, Group, Stack, Text, Title } from "@mantine/core";
-import { getComposedSchema, getServiceStatus } from "../../../../lib/orch";
-import { readServiceDoc } from "../../../../lib/desired-write";
+import { Alert, Stack, Title } from "@mantine/core";
+import { notFound } from "next/navigation";
+import { getComposedSchema, getServiceStatus, listGatedPlans, listRuns } from "../../../../lib/orch";
+import { readServiceDoc, SERVICE_ID_RE } from "../../../../lib/desired-write";
 import { buildFieldTree } from "../../../../lib/schema-form/build-field-tree";
 import type { JsonSchemaLike } from "../../../../lib/schema-form/types";
-import { ServiceFormClient } from "../service-form-client";
-import { DeleteServiceButton } from "./delete-button";
-import { PHASE_COLOR, StageErrorAlert } from "../../../../components/error-alert/ErrorAlert";
+import { ServiceDetail } from "./service-detail";
 
 export const dynamic = "force-dynamic";
 
-export default async function EditServicePage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
-  const [composed, doc, status] = await Promise.all([getComposedSchema(), readServiceDoc(id), getServiceStatus(id)]);
+export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
+  return { title: `${(await params).id} · wanfw` };
+}
 
-  if (!doc) {
-    return (
-      <Stack>
-        <Title order={2}>Edit service</Title>
-        <Alert color="red" title="Not found">
-          No service document for &quot;{id}&quot;.
-        </Alert>
-      </Stack>
-    );
-  }
+export default async function ServicePage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  if (!SERVICE_ID_RE.test(id)) notFound();
+  const doc = await readServiceDoc(id);
+  if (!doc) notFound();
+
+  const [composed, status, plans, runs] = await Promise.all([
+    getComposedSchema().catch(() => undefined),
+    getServiceStatus(id).catch(() => undefined),
+    listGatedPlans().catch(() => []),
+    listRuns(20).catch(() => []),
+  ]);
   if (!composed) {
     return (
       <Stack>
-        <Title order={2}>Edit service</Title>
+        <Title order={2}>{doc.metadata.displayName ?? id}</Title>
         <Alert color="red" title="Orchestrator unreachable">
-          Could not fetch the composed schema.
+          Could not fetch the service schema. Check <code>docker logs wanfw-orchestrator</code> on the host.
         </Alert>
       </Stack>
     );
@@ -37,37 +38,18 @@ export default async function EditServicePage({ params }: { params: Promise<{ id
   const fields = buildFieldTree(composed.service as JsonSchemaLike).map((f) =>
     f.path === "deploy" && f.kind === "object" ? { ...f, fields: f.fields.filter((sub) => sub.path !== "plugin") } : f,
   );
+  const expose = doc.spec.expose as { hostname?: string } | undefined;
 
   return (
-    <Stack>
-      <Group justify="space-between">
-        <Title order={2}>Edit service: {doc.metadata.displayName ?? id}</Title>
-        <DeleteServiceButton id={id} />
-      </Group>
-      {status && (
-        <Card withBorder padding="lg">
-          <Group gap="xs" mb={status.lastError ? "sm" : 0}>
-            <Badge color={PHASE_COLOR[status.phase] ?? "gray"}>{status.phase}</Badge>
-            {status.endpoints.map((endpoint) => (
-              <Text key={endpoint} size="sm" c="dimmed">
-                {endpoint}
-              </Text>
-            ))}
-            {status.certNotAfter && (
-              <Text size="sm" c="dimmed">
-                cert expires {new Date(status.certNotAfter).toLocaleDateString()}
-              </Text>
-            )}
-          </Group>
-          {status.lastError && <StageErrorAlert error={status.lastError} color={status.phase === "error" ? "red" : "orange"} />}
-        </Card>
-      )}
-      <ServiceFormClient
-        serviceId={id}
-        fields={fields}
-        initialDisplayName={doc.metadata.displayName}
-        initialSpec={doc.spec}
-      />
-    </Stack>
+    <ServiceDetail
+      id={id}
+      displayName={doc.metadata.displayName}
+      hostname={expose?.hostname}
+      initialStatus={status ?? null}
+      initialPlan={plans.find((p) => p.serviceId === id) ?? null}
+      runs={runs}
+      fields={fields}
+      spec={doc.spec}
+    />
   );
 }

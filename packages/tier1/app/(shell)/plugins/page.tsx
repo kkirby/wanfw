@@ -2,8 +2,11 @@ import { Alert, Badge, Button, Card, Code, Group, Stack, Table, TableTbody, Tabl
 import Link from "next/link";
 import { listPendingPlugins, listPluginStatuses, listTrustedPlugins, type PluginStatusDoc } from "../../../lib/orch";
 import { UploadForm } from "./upload-form";
+import { CopyCommand } from "../../../components/copy-command";
 
 export const dynamic = "force-dynamic";
+
+export const metadata = { title: "Plugins · wanfw" };
 
 const STATUS_PHASE_COLOR: Record<string, string> = {
   ok: "green",
@@ -57,6 +60,9 @@ export default async function PluginsPage() {
     error = `could not reach the orchestrator: ${(err as Error).message}`;
   }
   const statusById = new Map(statuses.map((s) => [s.pluginId, s]));
+  // A staged bundle whose exact bytes are already trusted isn't pending anything.
+  const trustedShas = new Set(trusted.map((t) => t.sha256));
+  pending = pending.filter((b) => !trustedShas.has(b.sha256) && !b.dirName.startsWith("."));
 
   return (
     <Stack>
@@ -69,7 +75,10 @@ export default async function PluginsPage() {
 
       <Card withBorder padding="lg">
         <Text fw={600} mb="sm">
-          Installed / trusted
+          Trusted
+        </Text>
+        <Text size="sm" c="dimmed" mb="sm">
+          Built-in plugins upgrade themselves when you rebuild the images.
         </Text>
         {trusted.length === 0 ? (
           <Text c="dimmed" size="sm">
@@ -124,7 +133,7 @@ export default async function PluginsPage() {
 
       <Card withBorder padding="lg">
         <Text fw={600} mb="sm">
-          Pending trust
+          Uploaded, not trusted yet
         </Text>
         {pending.length === 0 ? (
           <Text c="dimmed" size="sm">
@@ -145,10 +154,13 @@ export default async function PluginsPage() {
                       version {bundle.manifest?.version} — hash {bundle.sha256}
                     </Text>
                     {bundle.manifest?.capabilities && bundle.manifest.capabilities.length > 0 && (
-                      <Stack gap={2} mt="xs">
-                        {bundle.manifest.capabilities.map((c) => (
-                          <Text key={c.cap} size="sm">
-                            <Code>{c.cap}</Code> — {c.reason}
+                      <Stack gap={4} mt="xs">
+                        <Text size="sm" fw={500}>
+                          It asks for:
+                        </Text>
+                        {bundle.manifest.capabilities.map((c, i) => (
+                          <Text key={`${c.cap}-${i}`} size="sm">
+                            <Code>{c.cap}</Code> {Object.keys(c.scope ?? {}).length > 0 && <Code>{JSON.stringify(c.scope)}</Code>} — {c.reason}
                           </Text>
                         ))}
                       </Stack>
@@ -156,9 +168,7 @@ export default async function PluginsPage() {
                     <Text size="sm" fw={600} mt="sm">
                       Run on the host to trust this plugin:
                     </Text>
-                    <Code block mt={4}>
-                      {`wanfwctl plugin trust ${bundle.manifest?.id ?? bundle.dirName}@${bundle.sha256} --yes`}
-                    </Code>
+                    <CopyCommand command={`wanfwctl plugin trust ${bundle.manifest?.id ?? bundle.dirName}@${bundle.sha256} --yes`} />
                   </>
                 )}
               </Card>

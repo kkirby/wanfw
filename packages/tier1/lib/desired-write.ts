@@ -34,6 +34,19 @@ function tombstonePath(id: string): string {
   return join(DESIRED_DIR, "tombstones", `${id}.json`);
 }
 
+/**
+ * Asks the orchestrator to reconcile now. Best-effort: the write itself has
+ * already succeeded (the watcher and the 60s timer pick it up anyway), so a
+ * failed nudge must not turn a successful save into an error.
+ */
+async function nudge(): Promise<void> {
+  try {
+    await orchRequest("POST", "/nudge");
+  } catch {
+    // the orchestrator will see the change on its own
+  }
+}
+
 /** Tombstones older than this are ignored by the orchestrator, so they're deleted here (its mount is read-only). */
 const TOMBSTONE_TTL_MS = 7 * 24 * 3600_000;
 
@@ -81,7 +94,7 @@ export async function writeServiceDoc(id: string, spec: Record<string, unknown>,
   // delete's "remove the volumes" instruction.
   await rm(tombstonePath(id), { force: true });
   await pruneStaleTombstones();
-  await orchRequest("POST", "/nudge");
+  await nudge();
 }
 
 /**
@@ -97,5 +110,5 @@ export async function deleteServiceDoc(id: string, options: { removeVolumes?: bo
     await atomicWriteFile(tombstonePath(id), JSON.stringify({ serviceId: id, removeVolumes: true, at: new Date().toISOString() }, null, 2));
   }
   await rm(docPath, { force: true });
-  await orchRequest("POST", "/nudge");
+  await nudge();
 }

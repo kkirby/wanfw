@@ -2,7 +2,10 @@
 
 import { redirect } from "next/navigation";
 import { getComposedSchema } from "../../../lib/orch";
-import { deleteServiceDoc, writeServiceDoc, SERVICE_ID_RE } from "../../../lib/desired-write";
+import { deleteServiceDoc, readServiceDoc, writeServiceDoc, SERVICE_ID_RE } from "../../../lib/desired-write";
+
+/** Ids that collide with routes (`/services/new`). */
+const RESERVED_IDS = new Set(["new"]);
 import { validateDocument } from "../../../lib/schema-form/validate";
 import type { JsonSchemaLike } from "../../../lib/schema-form/types";
 
@@ -24,9 +27,17 @@ export async function saveServiceAction(
   id: string,
   displayName: string,
   spec: Record<string, unknown>,
+  options: { create?: boolean } = {},
 ): Promise<SaveServiceResult> {
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) {
-    return { ok: false, formError: "service id must be lowercase alphanumeric with hyphens" };
+  if (!SERVICE_ID_RE.test(id)) {
+    return { ok: false, formError: "service id must be lowercase letters, digits and hyphens, starting with a letter or digit" };
+  }
+  if (RESERVED_IDS.has(id)) {
+    return { ok: false, formError: `'${id}' is reserved -- pick another service id` };
+  }
+  // Creating must never silently overwrite an existing service.
+  if (options.create && (await readServiceDoc(id))) {
+    return { ok: false, formError: `a service named '${id}' already exists -- open it from the Services list to edit it` };
   }
 
   const composed = await getComposedSchema();

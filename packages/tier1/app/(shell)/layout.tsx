@@ -1,35 +1,78 @@
 "use client";
 
-import { AppShell, Group, NavLink, Title } from "@mantine/core";
+import { AppShell, Burger, Divider, Group, NavLink, Text, Title } from "@mantine/core";
+import { useDisclosure } from "@mantine/hooks";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
+import {
+  IconActivityHeartbeat,
+  IconBox,
+  IconCertificate,
+  IconFileText,
+  IconKey,
+  IconLayoutDashboard,
+  IconListCheck,
+  IconPlug,
+  IconSettings,
+  IconShieldLock,
+  IconStethoscope,
+} from "@tabler/icons-react";
 import { LogoutButton } from "./logout-button";
 
-const NAV_ITEMS = [
-  { href: "/", label: "Dashboard" },
-  { href: "/services", label: "Services" },
-  { href: "/certs", label: "Certs" },
-  { href: "/framework", label: "Framework" },
-  { href: "/plugins", label: "Plugins" },
-  { href: "/approvals", label: "Approvals" },
-  { href: "/secrets", label: "Secrets" },
-  { href: "/audit", label: "Audit log" },
-  { href: "/diagnostics", label: "Diagnostics" },
-  { href: "/instructions", label: "Setup instructions" },
+const PRIMARY = [
+  { href: "/", label: "Overview", icon: IconLayoutDashboard },
+  { href: "/services", label: "Services", icon: IconBox },
+  { href: "/approvals", label: "Approvals", icon: IconShieldLock },
+  { href: "/certs", label: "Certificates", icon: IconCertificate },
 ];
 
+const SETTINGS = [
+  { href: "/framework", label: "Framework", icon: IconSettings },
+  { href: "/plugins", label: "Plugins", icon: IconPlug },
+  { href: "/secrets", label: "Secrets", icon: IconKey },
+  { href: "/diagnostics", label: "Diagnostics", icon: IconStethoscope },
+  { href: "/audit", label: "Audit log", icon: IconListCheck },
+  { href: "/instructions", label: "Setup instructions", icon: IconFileText },
+];
+
+function isActive(pathname: string, href: string): boolean {
+  return href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+}
+
 export default function ShellLayout({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const [opened, { toggle, close }] = useDisclosure();
+  const item = (entry: (typeof PRIMARY)[number]) => (
+    <NavLink
+      key={entry.href}
+      component={Link}
+      href={entry.href}
+      label={entry.label}
+      leftSection={<entry.icon size={18} stroke={1.6} />}
+      active={isActive(pathname, entry.href)}
+      onClick={close}
+    />
+  );
+
   return (
-    <AppShell header={{ height: 56 }} navbar={{ width: 220, breakpoint: "sm" }} padding="md">
+    <AppShell header={{ height: 56 }} navbar={{ width: 230, breakpoint: "sm", collapsed: { mobile: !opened } }} padding="md">
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
-          <Title order={4}>wanfw</Title>
+          <Group gap="sm">
+            <Burger opened={opened} onClick={toggle} hiddenFrom="sm" size="sm" aria-label="Toggle navigation" />
+            <IconActivityHeartbeat size={22} />
+            <Title order={4}>wanfw</Title>
+          </Group>
           <LogoutButton />
         </Group>
       </AppShell.Header>
       <AppShell.Navbar p="xs">
-        {NAV_ITEMS.map((item) => (
-          <NavLink key={item.href} component={Link} href={item.href} label={item.label} />
-        ))}
+        {PRIMARY.map(item)}
+        <Divider my="sm" />
+        <Text size="xs" c="dimmed" px="sm" mb={4}>
+          Settings
+        </Text>
+        {SETTINGS.map(item)}
       </AppShell.Navbar>
       <AppShell.Main>{children}</AppShell.Main>
     </AppShell>

@@ -51,7 +51,10 @@ export function middleware(req: NextRequest) {
   // log and secrets store already hold elsewhere in this codebase.
   const sessionIdHash = sessionId ? createHash("sha256").update(sessionId).digest("hex").slice(0, 16) : null;
   const start = Date.now();
-  log.info("request", {
+  // Live-poll endpoints fire every few seconds per open tab; logging each
+  // one buried every other request.
+  const isPoll = /^\/api\/(status|overview|services\/[^/]+|containers\/[^/]+\/(logs|stats))$/.test(req.nextUrl.pathname);
+  if (!isPoll) log.info("request", {
     method: req.method,
     path: req.nextUrl.pathname,
     sessionIdHash,
