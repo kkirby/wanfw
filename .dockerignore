@@ -1,0 +1,16 @@
+# Keep host build output and dependency trees out of the image build context:
+# every Dockerfile runs its own `pnpm install --frozen-lockfile` + build, so
+# anything here would only bloat the context or, worse, shadow the in-image
+# install with host-platform binaries (better-sqlite3, argon2, sharp).
+**/node_modules
+**/.next
+**/dist
+!packages/*/src/__fixtures__/*/dist
+!test/integration/fixtures/*/dist
+.pnpm-store
+.git
+**/*.tsbuildinfo
+**/coverage
+**/.turbo
+**/.DS_Store
+*.log

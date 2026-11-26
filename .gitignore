@@ -5,6 +5,8 @@ dist/
 .DS_Store
 .turbo/
 coverage/
+*.tsbuildinfo
+.pnpm-store/
 
 # Fixture plugin bundles are checked in on purpose -- they're pre-built
 # "dist" output because pluginhost spawns them directly and they have no

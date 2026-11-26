@@ -21,13 +21,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build
-        # tier1's `next build` collects page data by importing lib/session-db.ts,
-        # which opens its sqlite file at module load time -- same reason
-        # deploy/tier1.Dockerfile sets this for its own build stage. Without it,
-        # the build tries (and fails) to mkdir the real runtime path /data/state.
         run: pnpm -r build
-        env:
-          WANFW_TIER1STATE_DB: /tmp/build-tier1.sqlite3
 
       - name: Typecheck
         run: pnpm -r typecheck
