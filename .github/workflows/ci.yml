@@ -29,6 +29,8 @@ jobs:
       - name: Unit tests
         run: pnpm -r test
 
+  # Build the three framework images once and hand them to every
+  # integration suite, instead of each suite rebuilding them.
   image-build:
     runs-on: ubuntu-latest
     needs: build-and-test
@@ -36,31 +38,44 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build framework images
-        run: |
-          docker compose -f deploy/docker-compose.yml build
+        run: docker compose -f deploy/docker-compose.yml build
 
+      - name: Save images
+        run: docker save wanfw/tier1:dev wanfw/orchestrator:dev wanfw/pluginhost:dev | gzip -1 > wanfw-images.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wanfw-images
+          path: wanfw-images.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  # Each suite brings up the real stack against live Docker, asserts, and
+  # tears itself down; they run in parallel on separate runners.
+  #   run                 container isolation (§12.5)
+  #   m1-plugin-runtime   trusted invoke, tampered-bundle refusal, out-of-grant rejection, timeout kill
+  #   pebble-e2e          real ACME DNS-01 against Pebble, both cert modes, renewal, mode switch, TXT cleanup
+  #   macvlan             pinned proxy IP/MAC, adoption across upgrade, stable across service changes,
+  #                       per-service fault isolation (dummy parent interface)
   integration:
     runs-on: ubuntu-latest
     needs: image-build
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [run, m1-plugin-runtime, pebble-e2e, macvlan]
+    name: integration (${{ matrix.suite }})
     steps:
       - uses: actions/checkout@v4
 
-      # run.sh brings the stack up, asserts §12.5, and tears down itself.
-      - name: Run integration assertions (§12.5)
-        run: bash test/integration/run.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: wanfw-images
 
-      # M1 acceptance (spec §15): trusted echo invoke, tampered-bundle
-      # refusal, out-of-grant rejection, wallMs timeout kill.
-      - name: Run M1 plugin runtime acceptance
-        run: bash test/integration/m1-plugin-runtime.sh
+      - name: Load framework images
+        run: gunzip -c wanfw-images.tar.gz | docker load && rm wanfw-images.tar.gz
 
-      # M3 acceptance (spec §15): real ACME DNS-01 flow against a local
-      # Pebble CA -- wildcard issuance, renewal, TXT cleanup on all paths.
-      - name: Run Pebble ACME e2e
-        run: bash test/integration/pebble-e2e.sh
-
-      # macvlan exposure: the proxy's address is the allocated one, Docker
-      # agrees, `wanfwctl status` reports it, and it survives adding a
-      # service and an orchestrator restart. Uses a dummy parent interface.
-      - name: Run macvlan exposure e2e
-        run: bash test/integration/macvlan.sh
+      - name: Run ${{ matrix.suite }}
+        env:
+          WANFW_IT_PREBUILT: "1"
+        run: bash test/integration/${{ matrix.suite }}.sh

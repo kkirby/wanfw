@@ -3,6 +3,10 @@
 # end; tampered bundle refused loudly with an audit entry; out-of-grant host
 # call rejected; sleep task killed at wallMs.
 set -euo pipefail
+# CI builds the images once and loads them into each suite's runner; set
+# WANFW_IT_PREBUILT=1 to use those instead of rebuilding.
+BUILD_FLAG="--build"
+[ -n "${WANFW_IT_PREBUILT:-}" ] && BUILD_FLAG=""
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures/echo-plugin"
@@ -13,7 +17,7 @@ pass() { echo "  [pass] $1"; }
 fail() { echo "  [FAIL] $1"; FAILURES=$((FAILURES + 1)); }
 
 echo "==> Bringing up orchestrator + pluginhost"
-docker compose up -d --build orchestrator pluginhost
+docker compose up -d $BUILD_FLAG orchestrator pluginhost
 sleep 3
 
 echo "==> Staging the echo test fixture into wanfw_staging"

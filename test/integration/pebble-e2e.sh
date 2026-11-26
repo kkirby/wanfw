@@ -6,6 +6,10 @@
 # modes, including switching between them with no route ever left without
 # a trusted cert.
 set -euo pipefail
+# CI builds the images once and loads them into each suite's runner; set
+# WANFW_IT_PREBUILT=1 to use those instead of rebuilding.
+BUILD_FLAG="--build"
+[ -n "${WANFW_IT_PREBUILT:-}" ] && BUILD_FLAG=""
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/../../deploy"
@@ -49,7 +53,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> Bringing up the compose stack + Pebble overlay"
-docker compose -f docker-compose.yml -f docker-compose.pebble.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.pebble.yml up -d $BUILD_FLAG
 for _ in $(seq 1 60); do ./wanfwctl status --json >/dev/null 2>&1 && break; sleep 2; done
 
 echo "==> Trusting every built-in, including dns-mock (test-only)"

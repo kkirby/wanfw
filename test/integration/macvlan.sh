@@ -9,6 +9,10 @@
 #   colima ssh -- sudo sh -c 'ip link add wanfw-dummy0 type dummy && ip link set wanfw-dummy0 up'
 #   MACVLAN_PARENT=wanfw-dummy0 bash test/integration/macvlan.sh
 set -euo pipefail
+# CI builds the images once and loads them into each suite's runner; set
+# WANFW_IT_PREBUILT=1 to use those instead of rebuilding.
+BUILD_FLAG="--build"
+[ -n "${WANFW_IT_PREBUILT:-}" ] && BUILD_FLAG=""
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/../../deploy"
@@ -44,7 +48,7 @@ trap cleanup EXIT
 json_field() { node -e "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>{const v=($1)(JSON.parse(s));process.stdout.write(v===undefined||v===null?'':String(v))})"; }
 
 echo "==> Bringing up the compose stack"
-docker compose -f docker-compose.yml up -d --build
+docker compose -f docker-compose.yml up -d $BUILD_FLAG
 
 echo "==> Waiting for the orchestrator's admin socket"
 for _ in $(seq 1 60); do

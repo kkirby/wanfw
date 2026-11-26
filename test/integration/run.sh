@@ -4,6 +4,10 @@
 # `docker exec`, tears down. Any failure aborts with a nonzero exit so CI
 # fails loudly.
 set -euo pipefail
+# CI builds the images once and loads them into each suite's runner; set
+# WANFW_IT_PREBUILT=1 to use those instead of rebuilding.
+BUILD_FLAG="--build"
+[ -n "${WANFW_IT_PREBUILT:-}" ] && BUILD_FLAG=""
 
 cd "$(dirname "$0")/../../deploy"
 
@@ -21,7 +25,7 @@ exec_in() {
 }
 
 echo "==> Bringing up the compose stack"
-docker compose up -d --build
+docker compose up -d $BUILD_FLAG
 
 echo "==> Waiting for containers to settle"
 sleep 5
