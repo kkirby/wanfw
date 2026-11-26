@@ -79,10 +79,15 @@ async function defaultPrompt(question: string): Promise<string> {
   return line;
 }
 
-/** Like defaultPrompt, but on a real terminal the answer isn't echoed (API keys, passwords). Piped input behaves as before. */
+/** Like defaultPrompt, but the answer is never shown: typed with echo off on a real terminal, printed as "(hidden)" when piped (API keys, passwords). */
 async function secretPrompt(question: string): Promise<string> {
-  if (!process.stdin.isTTY) return defaultPrompt(question);
   process.stdout.write(question);
+  if (!process.stdin.isTTY) {
+    // Piped answers: acknowledge the line without printing the secret itself.
+    const line = await nextStdinLine();
+    process.stdout.write(line ? "(hidden)\n" : "\n");
+    return line;
+  }
   ensureStdinLineListener();
   process.stdin.setRawMode(true);
   try {
