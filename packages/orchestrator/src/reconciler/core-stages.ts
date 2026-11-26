@@ -5,6 +5,7 @@ import { loadDesiredState, type DesiredState } from "../desired-state/index.js";
 import { resolveDependencies, type FrameworkSpec } from "../dependency-resolution/index.js";
 import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
 import type { Logger } from "../logger.js";
+import { applyPinnedProxyIp } from "../execute/exposure.js";
 
 /** Mutable holder for the framework doc's current role bindings (§5.3), read live by the T4.3 DNS broker to find the bound dnsProvider without threading desired state through the host API dispatcher. */
 export interface FrameworkRolesHolder {
@@ -55,6 +56,12 @@ export function buildLoadStage(deps: CoreStagesDeps): NamedStage {
           ?.macvlan;
         if (macvlan?.reservedCidr && macvlan.gateway) {
           deps.store.setIpamRange({ id: "macvlan", cidr: macvlan.reservedCidr, gateway: macvlan.gateway });
+          // An operator-pinned proxy address (macvlan.proxyIp) becomes the
+          // shared proxy's allocation, so network-macvlan's next
+          // ipam.allocate returns it and EXECUTE pins the proxy there.
+          if (applyPinnedProxyIp(deps.store, desiredState.framework)) {
+            deps.log?.info("proxy address pinned from framework.spec.network.macvlan.proxyIp", { component: "reconcile" });
+          }
         }
         if (desiredState.errors.length > 0) {
           return {

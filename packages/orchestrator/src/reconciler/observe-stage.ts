@@ -10,6 +10,8 @@ import type { PlanGraph } from "./plan-stage.js";
 import { WILDCARD_CERT_NAME } from "./plan-stage.js";
 import { CERT_LIFETIME_DAYS } from "../renewal/scheduler.js";
 import { gcPluginStatuses } from "../status/plugin-status.js";
+import { observeExposure, writeExposureStatus } from "../execute/exposure.js";
+import type { NetworkPlanLike } from "../execute/proxy-container.js";
 
 export interface ObserveStageDeps {
   store: StateStore;
@@ -17,6 +19,8 @@ export interface ObserveStageDeps {
   statusDir: string;
   /** meta.storedAt / meta.names of the wildcard cert's current generation, or undefined if it's never been stored -- same shape/source RENEWAL already reads (T4.6). Optional so existing callers/tests that don't care about cert status keep working unchanged. */
   readCertMeta?: (certName: string) => { storedAt: string; names: string[] } | undefined;
+  /** This host's LAN IP, when the installer provided it (WANFW_HOST_LAN_IP), for bridge-mode forward instructions. */
+  hostLanIp?: string;
 }
 
 /** Projects a service's cert-expiry field from the stored generation's `storedAt` plus the fixed 90-day Let's Encrypt lifetime (renewal/scheduler.ts's own documented assumption) -- not parsed from the certificate's real X.509 notAfter, since this codebase deliberately has no DER parser. Returns null when no cert covers this service's hostname yet. */
@@ -161,6 +165,21 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
       // needs no extra hook in the admin socket's untrust path.
       const trustedIds = new Set(deps.store.listTrustRecords().filter((r) => !r.revoked_at).map((r) => r.plugin_id));
       await gcPluginStatuses(deps.statusDir, trustedIds);
+
+      // Where the proxy is actually reachable, straight from Docker: the
+      // answer to "what do I forward my router to?" that used to require
+      // `docker inspect`. Best-effort -- never fails the stage.
+      try {
+        const exposure = await observeExposure({
+          docker: deps.docker,
+          networkPlan: (ctx.planGraph as { networkPlan?: NetworkPlanLike } | undefined)?.networkPlan,
+          providerId: (desiredState.framework.spec.roles as Record<string, string> | undefined)?.networkProvider,
+          hostLanIp: deps.hostLanIp,
+        });
+        await writeExposureStatus(deps.statusDir, exposure);
+      } catch (err) {
+        journal("observe:exposure", {}, { error: (err as Error).message });
+      }
 
       return { ok: true };
     },

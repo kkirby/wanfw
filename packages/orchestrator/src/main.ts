@@ -32,6 +32,7 @@ import { buildRealDockerClient } from "./execute/index.js";
 import { currentCertPaths, listCerts, readRenewalState, writeRenewalState } from "./certs/store.js";
 import { writePluginStatus } from "./status/plugin-status.js";
 import { inFlightInvocations } from "./trust/in-flight.js";
+import { adoptRunningProxyAddress } from "./execute/exposure.js";
 import { autoRetrustBuiltins, normalizeGrantsToTrustedManifests } from "./trust/trust-flow.js";
 
 const log = createLogger("orchestrator");
@@ -136,6 +137,17 @@ const gateSnapshotHolder: GateSnapshotHolder = { services: new Map() };
 /** The reconcile journal keeps roughly the last day of execute/observe steps; older rows are pruned in batches after each run. */
 const JOURNAL_KEEP_ROWS = 50_000;
 const dockerClient = buildRealDockerClient(paths.dockerSocketPath);
+
+// A macvlan proxy created before addresses were pinned has whatever IP
+// Docker picked -- which the operator's router is already forwarding to.
+// Record that address as the proxy's allocation before the first reconcile
+// pins it, so pinning keeps the proxy exactly where it is.
+try {
+  const adopted = await adoptRunningProxyAddress({ store: stateStore, docker: dockerClient, auditLog });
+  if (adopted) log.info("adopted the running proxy's exposure address", { component: "exposure", ...adopted });
+} catch (err) {
+  log.warn("could not check the running proxy's exposure address", { component: "exposure", error: (err as Error).message });
+}
 const rolesHolder: FrameworkRolesHolder = { roles: {} };
 
 // Reconcile engine (T3.4-T3.9): level-triggered, single-flight, coalescing.
@@ -170,6 +182,7 @@ const reconcileEngine = new ReconcileEngine({
       store: stateStore,
       docker: dockerClient,
       statusDir: paths.statusDir,
+      hostLanIp: process.env.WANFW_HOST_LAN_IP || undefined,
       readCertMeta: (name) => {
         const entry = listCerts(paths.certsDir).find((c) => c.name === name);
         return entry?.meta ? { storedAt: entry.meta.storedAt, names: entry.meta.names } : undefined;

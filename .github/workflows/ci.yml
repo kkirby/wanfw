@@ -58,3 +58,9 @@ jobs:
       # Pebble CA -- wildcard issuance, renewal, TXT cleanup on all paths.
       - name: Run Pebble ACME e2e
         run: bash test/integration/pebble-e2e.sh
+
+      # macvlan exposure: the proxy's address is the allocated one, Docker
+      # agrees, `wanfwctl status` reports it, and it survives adding a
+      # service and an orchestrator restart. Uses a dummy parent interface.
+      - name: Run macvlan exposure e2e
+        run: bash test/integration/macvlan.sh

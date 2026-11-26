@@ -6,7 +6,7 @@
  * IP, and the brief's own examples are all IPv4.
  */
 
-function ipToInt(ip: string): number {
+export function ipToInt(ip: string): number {
   const parts = ip.split(".").map(Number);
   if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
     throw new Error(`invalid IPv4 address: '${ip}'`);
@@ -14,7 +14,7 @@ function ipToInt(ip: string): number {
   return ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0;
 }
 
-function intToIp(n: number): string {
+export function intToIp(n: number): string {
   return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
 }
 
@@ -61,4 +61,31 @@ export function isIpInCidr(ip: string, cidr: string): boolean {
   const { networkInt, broadcastInt } = parseCidr(cidr);
   const n = ipToInt(ip);
   return n >= networkInt && n <= broadcastInt;
+}
+
+/**
+ * The addresses Docker's own IPAM will hand out on a network with this
+ * Subnet/Gateway/IPRange: everything inside IPRange (or the whole subnet
+ * without one) except the SUBNET's network and broadcast addresses and the
+ * gateway. Note the slice's own first/last addresses ARE allocatable when
+ * the slice is an IPRange -- which is exactly why Docker gave the macvlan
+ * proxy `.240` while wanfw's own `hostsInCidr(slice)` believed `.241`.
+ */
+export function dockerAllocatableAddresses(subnet: string, gateway?: string, ipRange?: string): string[] {
+  const net = parseCidr(subnet);
+  const range = parseCidr(ipRange ?? subnet);
+  const gw = gateway ? ipToInt(gateway) : undefined;
+  const out: string[] = [];
+  for (let n = Math.max(range.networkInt, net.networkInt + 1); n <= Math.min(range.broadcastInt, net.broadcastInt - 1); n++) {
+    if (n === gw) continue;
+    out.push(intToIp(n));
+  }
+  return out;
+}
+
+/** A locally-administered MAC derived from an IPv4 address -- the same 02:42:<ip bytes> scheme Docker itself used before 25.x, so an address keeps a stable MAC across container recreation. */
+export function macForIp(ip: string): string {
+  const n = ipToInt(ip);
+  const bytes = [0x02, 0x42, (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+  return bytes.map((b) => b.toString(16).padStart(2, "0")).join(":");
 }

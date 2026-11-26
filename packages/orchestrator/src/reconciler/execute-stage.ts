@@ -6,12 +6,13 @@ import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
 import type { GatedService } from "./gate-stage.js";
 import type { DockerClient } from "../execute/docker-client.js";
-import { ensureNetwork, ensureVolume, ensureContainer, connect, type StepResult } from "../execute/ensure.js";
+import { ensureNetwork, ensureVolume, ensureContainer, ensureExposureNetwork, connect, type StepResult } from "../execute/ensure.js";
 import { writeProxyConfigAndReload } from "../execute/proxy.js";
 import {
   buildProxyContainerSpec,
   proxyNetworksFrom,
   exposureNetworkDriverOptions,
+  resolveProxyPin,
   PROXY_CONTAINER_NAME,
   type NetworkPlanLike,
 } from "../execute/proxy-container.js";
@@ -121,11 +122,15 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
         );
         if (exposureNetwork) {
           try {
-            const exposureNetResult = await ensureNetwork(
+            const lanSubnet = (desiredState.framework.spec.network as { macvlan?: { subnet?: string } } | undefined)?.macvlan?.subnet;
+            const driverOptions = exposureNetworkDriverOptions(networkPlan, exposureNetwork, lanSubnet);
+            const pin = resolveProxyPin(deps.store, networkPlan, exposureNetwork, driverOptions);
+            const exposureNetResult = await ensureExposureNetwork(
               deps.docker,
               exposureNetwork,
-              { plan: planId, core: true },
-              exposureNetworkDriverOptions(networkPlan, exposureNetwork),
+              { plan: planId },
+              driverOptions,
+              PROXY_CONTAINER_NAME,
             );
             journal(exposureNetResult.step, {}, exposureNetResult);
 
@@ -136,10 +141,13 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
               deps.certsVolumeName,
               deps.proxycfgVolumeName,
             );
-            const proxyResult = await ensureContainer(deps.docker, PROXY_CONTAINER_NAME, proxySpec, {
-              plan: planId,
-              core: true,
-            });
+            const proxyResult = await ensureContainer(
+              deps.docker,
+              PROXY_CONTAINER_NAME,
+              proxySpec,
+              { plan: planId, core: true },
+              pin,
+            );
             journal(proxyResult.step, {}, proxyResult);
 
             for (const networkName of proxySpec.networks ?? []) {

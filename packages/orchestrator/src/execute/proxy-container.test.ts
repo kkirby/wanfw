@@ -45,17 +45,24 @@ describe("proxy-container (§8.4, ADR-9 core-emitted proxy)", () => {
   });
 
   describe("exposureNetworkDriverOptions (real-hardware macvlan fix)", () => {
-    it("pulls macvlan's driver/parent/subnet/gateway out of the plan's resources list by name", () => {
+    it("pulls macvlan's driver/parent/gateway out of the plan, applying the reserved slice as the network's IPRange", () => {
       const networkPlan = {
-        resources: [{ name: "wanfw_exposure", driver: "macvlan", parent: "eth0", ipamSubnet: "192.168.1.240/29", ipamGateway: "192.168.1.241" }],
+        resources: [{ name: "wanfw_exposure", driver: "macvlan", parent: "eth0", ipamSubnet: "192.168.1.240/29", ipamGateway: "192.168.1.1" }],
         attachment: { network: "wanfw_exposure" },
       };
       expect(exposureNetworkDriverOptions(networkPlan, "wanfw_exposure")).toEqual({
         driver: "macvlan",
         parent: "eth0",
-        subnet: "192.168.1.240/29",
-        gateway: "192.168.1.241",
+        ipRange: "192.168.1.240/29",
+        gateway: "192.168.1.1",
       });
+    });
+
+    it("uses the operator's real LAN subnet when given (no more /24 assumption)", () => {
+      const networkPlan = {
+        resources: [{ name: "wanfw_exposure", driver: "macvlan", parent: "eth0", ipamSubnet: "10.0.8.240/29", ipamGateway: "10.0.0.1" }],
+      };
+      expect(exposureNetworkDriverOptions(networkPlan, "wanfw_exposure", "10.0.0.0/20")).toMatchObject({ subnet: "10.0.0.0/20", ipRange: "10.0.8.240/29" });
     });
 
     it("returns undefined for a bridge-shaped plan with no resources entry -- Docker defaults to bridge, unchanged from before this fix", () => {

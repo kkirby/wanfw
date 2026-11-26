@@ -1,5 +1,6 @@
 import type { ContainerSpec, MountSpec } from "../validate/index.js";
-import type { CreateContainerOptions, DockerClient, NetworkDriverOptions } from "./docker-client.js";
+import { containingSlash24, type CreateContainerOptions, type DockerClient, type EndpointPin, type NetworkDriverOptions, type NetworkInspection } from "./docker-client.js";
+import { parseCidr } from "../ipam/cidr.js";
 import { computeConfigHash, computeNetworkConfigHash, computeVolumeConfigHash } from "./confighash.js";
 import { MANAGED_LABEL } from "./docker-client.js";
 
@@ -77,8 +78,10 @@ export async function ensureContainer(
   name: string,
   spec: ContainerSpec,
   labels: { service?: string; plan: string; core?: boolean },
+  /** Core-emitted containers only (the proxy): a fixed address/MAC on one network. Part of the confighash, so changing it recreates the container. */
+  pin?: EndpointPin,
 ): Promise<StepResult> {
-  const confighash = computeConfigHash(spec);
+  const confighash = computeConfigHash(spec, pin);
   const existing = await docker.findManagedContainerByName(name);
   if (existing && existing.labels["wanfw.confighash"] === confighash) {
     // Same config, but not actually running (e.g. a prior EXECUTE crashed
@@ -115,6 +118,7 @@ export async function ensureContainer(
     cpus: spec.resources?.cpus ? Number(spec.resources.cpus) : undefined,
     restartPolicy: spec.restart,
     primaryNetwork: spec.networks?.[0],
+    ...(pin ? { endpointPin: pin } : {}),
     labels: baseLabels({
       ...(labels.service ? { "wanfw.service": labels.service } : {}),
       "wanfw.plan": labels.plan,
@@ -149,4 +153,81 @@ export async function connect(docker: DockerClient, containerName: string, netwo
   }
   await docker.connectNetwork(container.id, networkName);
   return { step: `connect:${containerName}->${networkName}`, changed: true, detail: "connected" };
+}
+
+/** disconnect: detach a container from a network it's attached to; a no-op if it isn't. */
+export async function disconnect(docker: DockerClient, containerName: string, networkName: string): Promise<StepResult> {
+  const container = await docker.findManagedContainerByName(containerName);
+  if (!container || !container.networks.includes(networkName)) {
+    return { step: `disconnect:${containerName}->${networkName}`, changed: false, detail: "not connected" };
+  }
+  await docker.disconnectNetwork(container.id, networkName);
+  return { step: `disconnect:${containerName}->${networkName}`, changed: true, detail: "disconnected" };
+}
+
+function sameCidr(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return a === b;
+  try {
+    const pa = parseCidr(a);
+    const pb = parseCidr(b);
+    return pa.networkInt === pb.networkInt && pa.prefixLen === pb.prefixLen;
+  } catch {
+    return a === b;
+  }
+}
+
+/**
+ * How an existing network differs from what's wanted, as human-readable
+ * reasons (empty = matches). Only what the caller specified is compared:
+ * a bridge network's subnet is Docker's choice, so only its driver counts.
+ */
+export function describeNetworkDrift(existing: NetworkInspection, desired: NetworkDriverOptions | undefined): string[] {
+  const drift: string[] = [];
+  const wantDriver = desired?.driver ?? "bridge";
+  if (existing.driver !== wantDriver) drift.push(`driver is ${existing.driver}, want ${wantDriver}`);
+  if (desired?.parent && existing.parent !== desired.parent) drift.push(`parent is ${existing.parent ?? "(none)"}, want ${desired.parent}`);
+  if (desired?.gateway) {
+    const wantSubnet = desired.subnet ?? containingSlash24(desired.gateway);
+    if (!sameCidr(existing.subnet, wantSubnet)) drift.push(`subnet is ${existing.subnet ?? "(none)"}, want ${wantSubnet}`);
+    if (existing.gateway !== desired.gateway) drift.push(`gateway is ${existing.gateway ?? "(none)"}, want ${desired.gateway}`);
+    if (desired.ipRange && !sameCidr(existing.ipRange, desired.ipRange)) drift.push(`ip range is ${existing.ipRange ?? "(none)"}, want ${desired.ipRange}`);
+  }
+  return drift;
+}
+
+/**
+ * The exposure network, kept matching the bound provider's plan. Unlike
+ * every other network (`ensureNetwork`: name is the whole identity, never
+ * recreated), this one IS recreated when its driver/parent/IPAM drift --
+ * e.g. a `wanfw_exposure` created before the macvlan driver was actually
+ * honored is a plain bridge network forever otherwise, or the operator
+ * switched providers. The only container ever attached to it is the
+ * proxy (`proxyContainerName`), which is removed first and recreated by
+ * the caller's next `ensureContainer`; anything else attached is
+ * refused rather than disturbed.
+ */
+export async function ensureExposureNetwork(
+  docker: DockerClient,
+  name: string,
+  labels: { plan: string },
+  desired: NetworkDriverOptions | undefined,
+  proxyContainerName: string,
+): Promise<StepResult> {
+  const existing = await docker.inspectNetwork(name);
+  if (!existing) return ensureNetwork(docker, name, { plan: labels.plan, core: true }, desired);
+
+  const drift = describeNetworkDrift(existing, desired);
+  if (drift.length === 0) return { step: `ensureNetwork:${name}`, changed: false, detail: "already exists" };
+
+  const strangers = existing.containers.filter((c) => c !== proxyContainerName);
+  if (strangers.length > 0) {
+    throw new Error(
+      `${name} doesn't match the network provider's plan (${drift.join("; ")}), but it can't be recreated while other containers are attached to it: ${strangers.join(", ")}`,
+    );
+  }
+  const proxy = await docker.findManagedContainerByName(proxyContainerName);
+  if (proxy) await docker.removeContainer(proxy.id);
+  await docker.removeNetwork(existing.id);
+  await ensureNetwork(docker, name, { plan: labels.plan, core: true }, desired);
+  return { step: `ensureNetwork:${name}`, changed: true, detail: `recreated: ${drift.join("; ")}` };
 }

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "./state-store/store.js";
 import { FakeDockerClient } from "./execute/fake-docker-client.js";
-import { PROXY_CONTAINER_NAME } from "./execute/proxy-container.js";
+import { EXPOSURE_NETWORK_NAME, PROXY_CONTAINER_NAME } from "./execute/proxy-container.js";
+import { ensureContainer, ensureNetwork } from "./execute/ensure.js";
 import { builtinConsistencyCheck, runDoctorChecks, type DoctorCheck } from "./doctor.js";
 
 function find(checks: DoctorCheck[], name: string): DoctorCheck {
@@ -247,5 +248,47 @@ describe("runDoctorChecks (T5.4)", () => {
     const boundChecks = await runDoctorChecks({ store, docker: new FakeDockerClient() });
     expect(find(boundChecks, "dns-provider").status).toBe("info");
     expect(find(boundChecks, "dns-provider").message).toContain("dns-namecheap");
+  });
+
+  describe("exposure (the proxy's real address vs. wanfw's allocation)", () => {
+    const MACVLAN = { driver: "macvlan", parent: "eth0", gateway: "192.168.1.1", ipRange: "192.168.1.240/29" };
+
+    async function macvlanDocker(pinIp?: string): Promise<FakeDockerClient> {
+      const docker = new FakeDockerClient();
+      await ensureNetwork(docker, EXPOSURE_NETWORK_NAME, { plan: "p", core: true }, MACVLAN);
+      await ensureContainer(docker, PROXY_CONTAINER_NAME, { image: "caddy", networks: [EXPOSURE_NETWORK_NAME] }, { plan: "p", core: true },
+        pinIp ? { network: EXPOSURE_NETWORK_NAME, ipv4: pinIp } : undefined);
+      return docker;
+    }
+
+    it("passes, naming the forward target, when the proxy is pinned at wanfw's allocation", async () => {
+      const store = await freshStore();
+      store.setFrameworkDoc(macvlanFramework);
+      store.setIpamRange({ id: "macvlan", cidr: "192.168.1.240/29", gateway: "192.168.1.1" });
+      store.adoptIp("macvlan", "shared-proxy", "192.168.1.242");
+      const check = find(await runDoctorChecks({ store, docker: await macvlanDocker("192.168.1.242") }), "exposure");
+      expect(check.status).toBe("pass");
+      expect(check.message).toMatch(/forward WAN:443 and WAN:80 to 192\.168\.1\.242 \(pinned\)/);
+    });
+
+    it("warns when the proxy isn't at the address wanfw allocated", async () => {
+      const store = await freshStore();
+      store.setFrameworkDoc(macvlanFramework);
+      store.setIpamRange({ id: "macvlan", cidr: "192.168.1.240/29", gateway: "192.168.1.1" });
+      store.adoptIp("macvlan", "shared-proxy", "192.168.1.241");
+      const check = find(await runDoctorChecks({ store, docker: await macvlanDocker() }), "exposure");
+      expect(check.status).toBe("warn");
+      expect(check.message).toMatch(/at 192\.168\.1\.240 but wanfw allocated 192\.168\.1\.241/);
+    });
+
+    it("fails when the exposure network has the wrong driver for the bound provider", async () => {
+      const store = await freshStore();
+      store.setFrameworkDoc(macvlanFramework);
+      const docker = new FakeDockerClient();
+      await ensureNetwork(docker, EXPOSURE_NETWORK_NAME, { plan: "p", core: true });
+      const check = find(await runDoctorChecks({ store, docker }), "exposure");
+      expect(check.status).toBe("fail");
+      expect(check.message).toMatch(/is a bridge network but network-macvlan needs macvlan/);
+    });
   });
 });

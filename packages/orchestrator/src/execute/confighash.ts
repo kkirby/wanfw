@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJSONStringify, type JsonValue } from "@wanfw/core-schemas";
 import type { ContainerSpec } from "../validate/index.js";
+import type { EndpointPin } from "./docker-client.js";
 
 /**
  * `wanfw.confighash` (ADR-9): sha256 of the *full* canonical ContainerSpec
@@ -12,8 +13,11 @@ import type { ContainerSpec } from "../validate/index.js";
  * state must change*) -- an env-only edit must recreate the container even
  * though it never needs re-approval.
  */
-export function computeConfigHash(spec: ContainerSpec): string {
-  const json = canonicalJSONStringify(spec as unknown as JsonValue);
+export function computeConfigHash(spec: ContainerSpec, pin?: EndpointPin): string {
+  // `pin` (the core-emitted proxy's fixed exposure address) is folded in
+  // only when present, so every unpinned container's hash -- every service
+  // container's -- is exactly what it was before pins existed.
+  const json = canonicalJSONStringify((pin ? { ...spec, pin } : spec) as unknown as JsonValue);
   return createHash("sha256").update(json, "utf8").digest("hex");
 }
 

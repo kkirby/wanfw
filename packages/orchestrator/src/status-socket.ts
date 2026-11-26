@@ -14,6 +14,7 @@ import type { AuditLog } from "./audit-log.js";
 import type { DockerClient } from "./execute/docker-client.js";
 import type { PluginConnectionHolder } from "./admin-socket.js";
 import { runDoctorChecks } from "./doctor.js";
+import { readExposureStatus } from "./execute/exposure.js";
 
 /**
  * Status socket (§2.2): read-only, pure validation, and two nudge-class
@@ -37,6 +38,7 @@ export const STATUS_SOCKET_ROUTE_ALLOWLIST: ReadonlyArray<{ method: string; path
   { method: "GET", path: "/status/services/:id" },
   { method: "GET", path: "/status/plugins" },
   { method: "GET", path: "/status/plugins/:id" },
+  { method: "GET", path: "/status/exposure" },
   { method: "GET", path: "/schema" },
   { method: "GET", path: "/approvals/pending" },
   { method: "POST", path: "/validate" },
@@ -94,6 +96,16 @@ export function buildStatusSocketRouter(
     status: 200,
     body: heartbeat.current,
   }));
+
+  // Where the proxy is actually reachable (OBSERVE's exposure.json): the
+  // address to forward the router to, read-only like every GET here.
+  router.register("GET", "/status/exposure", async () => {
+    if (!extra?.statusDir) return { status: 404, body: { error: "not_found", message: "no exposure status yet" } };
+    const exposure = await readExposureStatus(extra.statusDir);
+    return exposure
+      ? { status: 200, body: exposure }
+      : { status: 404, body: { error: "not_found", message: "no exposure status yet -- the first reconcile hasn't reached the proxy" } };
+  });
 
   router.register("GET", "/status/services", async () => {
     if (!extra?.statusDir) return { status: 200, body: { services: [] } };

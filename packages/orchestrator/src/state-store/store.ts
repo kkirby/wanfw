@@ -55,6 +55,8 @@ export interface IpamAllocationRow {
   released_at: string | null;
   /** Stable idempotency key (e.g. `EndpointRequest.purpose`) so a repeat `allocateIp(rangeId, owner)` call for the same logical resource reuses its existing address instead of minting a new one every reconcile. Null for pre-owner-column rows and for callers that never pass one (kept legacy-compatible; those always allocate fresh, same as before). */
   owner: string | null;
+  /** MAC to pin alongside the address (migration 4); null = derive from the IP. */
+  mac?: string | null;
 }
 
 export class IpamExhaustedError extends Error {}
@@ -373,6 +375,43 @@ export class StateStore {
         .run(candidate, rangeId, new Date().toISOString(), owner ?? null);
 
       return candidate;
+    })();
+  }
+
+  /** The live allocation an owner holds in a range, if any. */
+  getOwnerAllocation(rangeId: string, owner: string): IpamAllocationRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM ipam_allocations WHERE range_id = ? AND owner = ? AND released_at IS NULL")
+      .get(rangeId, owner) as IpamAllocationRow | undefined;
+  }
+
+  /**
+   * Makes `ip` (and `mac`, if given) the owner's one live allocation in the
+   * range: any other live address the owner held is released, in one
+   * transaction. Used to adopt an address that's already in real use (a
+   * running proxy whose IP Docker picked) or that the operator pinned
+   * explicitly -- so wanfw's record matches reality instead of moving the
+   * container to a different address. Refuses an address another owner
+   * currently holds.
+   */
+  adoptIp(rangeId: string, owner: string, ip: string, mac?: string): void {
+    this.db.transaction(() => {
+      const holder = this.db
+        .prepare("SELECT owner FROM ipam_allocations WHERE ip = ? AND released_at IS NULL")
+        .get(ip) as { owner: string | null } | undefined;
+      if (holder && holder.owner !== owner) {
+        throw new Error(`cannot adopt ${ip} for '${owner}': it is allocated to '${holder.owner ?? "(unowned)"}'`);
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare("UPDATE ipam_allocations SET released_at = ? WHERE range_id = ? AND owner = ? AND ip != ? AND released_at IS NULL")
+        .run(now, rangeId, owner, ip);
+      this.db
+        .prepare(
+          `INSERT INTO ipam_allocations (ip, range_id, allocated_at, owner, mac) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(ip) DO UPDATE SET range_id = excluded.range_id, owner = excluded.owner, mac = excluded.mac, released_at = NULL`,
+        )
+        .run(ip, rangeId, now, owner, mac ?? null);
     })();
   }
 

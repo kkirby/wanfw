@@ -96,6 +96,7 @@ describe("ensure primitives (§7 EXECUTE, ADR-9)", () => {
     const docker = new FakeDockerClient();
     const spec: ContainerSpec = { image: "jellyfin/jellyfin:10.9.11" };
     await ensureContainer(docker, "wanfw_jellyfin", spec, { service: "jellyfin", plan: "p1" });
+    await ensureNetwork(docker, "wanfw_svc_jellyfin", { service: "jellyfin", plan: "p1" });
     const first = await connect(docker, "wanfw_jellyfin", "wanfw_svc_jellyfin");
     expect(first.changed).toBe(true);
     const second = await connect(docker, "wanfw_jellyfin", "wanfw_svc_jellyfin");

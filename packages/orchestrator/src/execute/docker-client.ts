@@ -45,14 +45,67 @@ export interface CreateContainerOptions {
   labels: Record<string, string>;
   restartPolicy?: string;
   primaryNetwork?: string;
+  /**
+   * A fixed address (and optionally MAC) on one network, applied at create
+   * time via NetworkingConfig.EndpointsConfig. Core-only: used for the
+   * proxy's exposure network, never derived from a plugin-emitted
+   * ContainerSpec. Without it Docker picks any free address in the
+   * network's range -- which is how the macvlan proxy's real IP drifted
+   * from the one wanfw allocated, and moved on every recreate.
+   */
+  endpointPin?: EndpointPin;
+}
+
+export interface EndpointPin {
+  network: string;
+  ipv4: string;
+  mac?: string;
 }
 
 export interface NetworkDriverOptions {
   driver?: string;
   parent?: string;
-  /** wanfw's own reserved CIDR slice (§8.4) -- applied as the Docker network's `IPRange`, not its `Subnet`; see `containingSlash24`'s own comment for why. */
+  /** The network's full Subnet -- for macvlan, the real LAN CIDR. Defaults to the /24 containing `gateway` for framework docs that predate `network.macvlan.subnet`. */
+  subnet?: string;
+  /** wanfw's own reserved slice (§8.4), applied as the network's `IPRange` so Docker's own allocation stays inside it. */
+  ipRange?: string;
+  gateway?: string;
+}
+
+/** One container's attachment to one network, as Docker reports it. */
+export interface ContainerNetworkAttachment {
+  /** The address the container actually has on this network. */
+  ipv4?: string;
+  /** The address explicitly requested at create/connect time (IPAMConfig), if any -- empty means Docker picked `ipv4` itself. */
+  pinnedIpv4?: string;
+  mac?: string;
+}
+
+export interface ContainerInspection {
+  id: string;
+  name: string;
+  /** Docker's state string: created, running, restarting, exited, ... */
+  state: string;
+  exitCode?: number;
+  restartCount: number;
+  startedAt?: string;
+  /** Healthcheck status (healthy/unhealthy/starting), when the image defines one. */
+  health?: string;
+  image: string;
+  labels: Record<string, string>;
+  networks: Record<string, ContainerNetworkAttachment>;
+}
+
+export interface NetworkInspection {
+  id: string;
+  name: string;
+  driver: string;
+  parent?: string;
   subnet?: string;
   gateway?: string;
+  ipRange?: string;
+  /** Names of every container attached (managed or not). */
+  containers: string[];
 }
 
 /** One-shot CPU/memory snapshot of a managed container (`GET /containers/:name/stats`). */
@@ -86,7 +139,13 @@ export interface DockerClient {
   removeContainer(id: string): Promise<void>;
   startContainer(id: string): Promise<void>;
   connectNetwork(containerId: string, networkName: string): Promise<void>;
+  disconnectNetwork(containerId: string, networkName: string): Promise<void>;
   exec(containerName: string, cmd: string[]): Promise<{ exitCode: number; output: string }>;
+
+  /** Full detail for one `wanfw.managed=true` container (undefined for anything unmanaged or missing). */
+  inspectContainer(name: string): Promise<ContainerInspection | undefined>;
+  /** Full detail for one `wanfw.managed=true` network (undefined for anything unmanaged or missing). */
+  inspectNetwork(name: string): Promise<NetworkInspection | undefined>;
 
   /** OBSERVE/GC (§7, ADR-9): every list here is scoped to `wanfw.managed=true` -- unlabeled bystanders are structurally invisible, never queried. */
   listManagedContainers(): Promise<DockerContainerInfo[]>;
@@ -146,7 +205,7 @@ const MANAGED_LABEL = "wanfw.managed";
  * sized LAN, but not one this fix needs to solve to be a real improvement
  * over "never actually creates a macvlan network at all."
  */
-function containingSlash24(ip: string): string {
+export function containingSlash24(ip: string): string {
   const octets = ip.split(".");
   return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
 }
@@ -205,10 +264,17 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
         CheckDuplicate: true,
         Driver: driverOptions?.driver,
         Options: driverOptions?.parent ? { parent: driverOptions.parent } : undefined,
-        IPAM:
-          driverOptions?.subnet && driverOptions?.gateway
-            ? { Config: [{ Subnet: containingSlash24(driverOptions.gateway), Gateway: driverOptions.gateway, IPRange: driverOptions.subnet }] }
-            : undefined,
+        IPAM: driverOptions?.gateway
+          ? {
+              Config: [
+                {
+                  Subnet: driverOptions.subnet ?? containingSlash24(driverOptions.gateway),
+                  Gateway: driverOptions.gateway,
+                  ...(driverOptions.ipRange ? { IPRange: driverOptions.ipRange } : {}),
+                },
+              ],
+            }
+          : undefined,
       });
       return { id: created.id, name, labels };
     },
@@ -264,9 +330,23 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
         Target: m.target,
         ReadOnly: m.readOnly ?? false,
       }));
+      const pin = options.endpointPin;
       const container = await docker.createContainer({
         name: options.name,
         Image: options.image,
+        // Both the endpoint-level MAC (API >= 1.44) and the deprecated
+        // container-level one (older daemons) -- Docker accepts both when
+        // they agree.
+        ...(pin?.mac ? { MacAddress: pin.mac } : {}),
+        ...(pin
+          ? {
+              NetworkingConfig: {
+                EndpointsConfig: {
+                  [pin.network]: { IPAMConfig: { IPv4Address: pin.ipv4 }, ...(pin.mac ? { MacAddress: pin.mac } : {}) },
+                },
+              },
+            }
+          : {}),
         Cmd: options.cmd,
         Entrypoint: options.entrypoint,
         Env: options.env ? Object.entries(options.env).map(([k, v]) => `${k}=${v}`) : undefined,
@@ -313,6 +393,57 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
       const net = networks.find((n) => n.Name === networkName);
       if (!net) throw new Error(`network ${networkName} not found`);
       await docker.getNetwork(net.Id).connect({ Container: containerId });
+    },
+
+    async disconnectNetwork(containerId, networkName) {
+      const networks = await docker.listNetworks({ filters: JSON.stringify({ name: [networkName] }) });
+      const net = networks.find((n) => n.Name === networkName);
+      if (!net) return;
+      await docker.getNetwork(net.Id).disconnect({ Container: containerId, Force: true });
+    },
+
+    async inspectContainer(name) {
+      const listed = await this.findManagedContainerByName(name);
+      if (!listed) return undefined;
+      const info = await docker.getContainer(listed.id).inspect();
+      const networks: Record<string, ContainerNetworkAttachment> = {};
+      for (const [netName, ep] of Object.entries(info.NetworkSettings?.Networks ?? {})) {
+        const endpoint = ep as { IPAddress?: string; MacAddress?: string; IPAMConfig?: { IPv4Address?: string } | null };
+        networks[netName] = {
+          ...(endpoint.IPAddress ? { ipv4: endpoint.IPAddress } : {}),
+          ...(endpoint.IPAMConfig?.IPv4Address ? { pinnedIpv4: endpoint.IPAMConfig.IPv4Address } : {}),
+          ...(endpoint.MacAddress ? { mac: endpoint.MacAddress } : {}),
+        };
+      }
+      return {
+        id: info.Id,
+        name,
+        state: info.State?.Status ?? "unknown",
+        ...(typeof info.State?.ExitCode === "number" ? { exitCode: info.State.ExitCode } : {}),
+        restartCount: info.RestartCount ?? 0,
+        ...(info.State?.StartedAt && !info.State.StartedAt.startsWith("0001-") ? { startedAt: info.State.StartedAt } : {}),
+        ...(info.State?.Health?.Status ? { health: info.State.Health.Status } : {}),
+        image: info.Config?.Image ?? "",
+        labels: info.Config?.Labels ?? {},
+        networks,
+      };
+    },
+
+    async inspectNetwork(name) {
+      const listed = await this.findManagedNetworkByName(name);
+      if (!listed) return undefined;
+      const info = await docker.getNetwork(listed.id).inspect();
+      const ipam = (info.IPAM?.Config ?? [])[0] as { Subnet?: string; Gateway?: string; IPRange?: string } | undefined;
+      return {
+        id: info.Id,
+        name: info.Name,
+        driver: info.Driver,
+        ...(info.Options?.parent ? { parent: info.Options.parent } : {}),
+        ...(ipam?.Subnet ? { subnet: ipam.Subnet } : {}),
+        ...(ipam?.Gateway ? { gateway: ipam.Gateway } : {}),
+        ...(ipam?.IPRange ? { ipRange: ipam.IPRange } : {}),
+        containers: Object.values((info.Containers ?? {}) as Record<string, { Name?: string }>).map((c) => c.Name ?? ""),
+      };
     },
 
     async listManagedContainers() {

@@ -38,12 +38,41 @@ describe("wanfwctl-inner CLI", () => {
     return socketPath;
   }
 
-  it("status: exits 0 and prints the heartbeat JSON when the socket is reachable", async () => {
+  it("status --json: exits 0 and prints the raw status document when the socket is reachable", async () => {
     const socketPath = await bootAdminSocket({ phase: "live", ts: "2026-01-01T00:00:00Z", version: "0.1.0" });
+    const out = captureOutput();
+    const code = await runCli(["status", "--json"], { adminSocketPath: socketPath, ...out });
+    expect(code).toBe(EXIT_CODES.ok);
+    expect(JSON.parse(out.lines.join(""))).toEqual({ phase: "live", ts: "2026-01-01T00:00:00Z", version: "0.1.0" });
+  });
+
+  it("status (default): says where the proxy is and exactly what to forward the router to", async () => {
+    const socketPath = await bootAdminSocket({
+      phase: "live",
+      ts: "2026-01-01T00:00:00Z",
+      version: "0.1.0",
+      lastRunAt: new Date().toISOString(),
+      runCount: 7,
+      lastTrigger: "timer",
+      exposure: {
+        provider: "network-macvlan",
+        driver: "macvlan",
+        parent: "eth0",
+        actualIp: "192.168.1.240",
+        pinned: true,
+        proxyState: "running",
+        forwardInstructions: ["WAN:443 -> 192.168.1.240:443", "WAN:80 -> 192.168.1.240:80"],
+        problems: [],
+      },
+    });
     const out = captureOutput();
     const code = await runCli(["status"], { adminSocketPath: socketPath, ...out });
     expect(code).toBe(EXIT_CODES.ok);
-    expect(JSON.parse(out.lines.join(""))).toEqual({ phase: "live", ts: "2026-01-01T00:00:00Z", version: "0.1.0" });
+    const text = out.lines.join("\n");
+    expect(text).toMatch(/Framework: live/);
+    expect(text).toMatch(/run #7, triggered by timer/);
+    expect(text).toMatch(/proxy address:\s+192\.168\.1\.240 \(pinned\)/);
+    expect(text).toMatch(/WAN:443 -> 192\.168\.1\.240:443/);
   });
 
   it("status: exits 7 (daemonUnreachable) when the admin socket does not exist", async () => {

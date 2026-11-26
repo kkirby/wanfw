@@ -30,6 +30,7 @@ describe("runInit (T5.3 wizard)", () => {
     wanIp?: string | null;
     statusOk?: string;
     lastError?: { stage: string; message: string };
+    exposure?: unknown;
     probeMacvlan?: { ok: boolean; reason?: string } | Array<{ ok: boolean; reason?: string }>;
     existingSecretNames?: string[];
   }) {
@@ -65,7 +66,15 @@ describe("runInit (T5.3 wizard)", () => {
     let runCount = 0;
     router.register("GET", "/status", async () => {
       runCount += 1;
-      return { status: 200, body: { phase: overrides?.statusOk ?? "live", runCount, ...(overrides?.lastError ? { lastError: overrides.lastError } : {}) } };
+      return {
+        status: 200,
+        body: {
+          phase: overrides?.statusOk ?? "live",
+          runCount,
+          ...(overrides?.lastError ? { lastError: overrides.lastError } : {}),
+          ...(overrides?.exposure !== undefined ? { exposure: overrides.exposure } : {}),
+        },
+      };
     });
     router.register("GET", "/network/wan-ip", async () => ({ status: 200, body: { ip: overrides?.wanIp === undefined ? "203.0.113.5" : overrides.wanIp } }));
     router.register("POST", "/operator-info", async ({ body }) => {
@@ -441,5 +450,18 @@ describe("runInit (T5.3 wizard)", () => {
     await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
     expect(out.lines.some((l) => l.includes("proxy is up"))).toBe(false);
     expect(out.lines.some((l) => l.includes("FAILED") && l.includes("plan: pluginhost unreachable"))).toBe(true);
+  });
+
+  it("macvlan: prints the proxy's real address as the router forward target (not a placeholder)", async () => {
+    const { socketPath, statusDir } = await bootFakeAdmin({
+      exposure: { forwardInstructions: ["WAN:443 -> 192.168.1.240:443", "WAN:80 -> 192.168.1.240:80"] },
+    });
+    const out = captureOutput();
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "myuser", "myusername", "mykey", "y", "n", "eth0", "192.168.1.240/29", "192.168.1.1"]);
+    const code = await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
+    expect(code).toBe(0);
+    const text = out.lines.join("\n");
+    expect(text).toMatch(/Forward on your router: WAN:443 -> 192\.168\.1\.240:443, WAN:80 -> 192\.168\.1\.240:80/);
+    expect(text).not.toMatch(/plugin invoke network-macvlan/);
   });
 });

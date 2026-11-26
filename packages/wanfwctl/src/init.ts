@@ -414,10 +414,18 @@ export async function runInit(deps: InitDeps): Promise<number> {
   await mkdir(statusDir, { recursive: true });
   await writeFile(join(statusDir, "setup-token.json"), JSON.stringify({ token, createdAt: new Date().toISOString() }));
 
+  // Where the proxy actually is, as the orchestrator observed it from Docker
+  // (exposure.json) -- not a placeholder the operator has to go dig up.
+  const exposureRes = await adminRequest(deps.adminSocketPath, "GET", "/status").catch(() => undefined);
+  const forwards = ((exposureRes?.body as { exposure?: { forwardInstructions?: string[] } | null } | undefined)?.exposure?.forwardInstructions ?? []).filter(
+    (f) => !f.includes("<"),
+  );
   const forwardInstruction =
-    net.networkProvider === "network-macvlan"
-      ? "Forward WAN:443 (and :80) to the proxy's macvlan IP -- run `wanfwctl plugin invoke network-macvlan network.plan '{...}'` or check `wanfwctl status` for the exact address once allocated."
-      : "Forward WAN:443 (and :80) to this host's LAN IP.";
+    forwards.length > 0
+      ? `Forward on your router: ${forwards.join(", ")}`
+      : net.networkProvider === "network-macvlan"
+        ? "Forward WAN:443 and WAN:80 to the proxy's macvlan address -- it isn't known yet; `wanfwctl status` shows it (and the exact forward lines) once the proxy is up."
+        : "Forward WAN:443 and WAN:80 to this host's LAN IP.";
   const dnsInstruction = `Point DNS: *.${basics.domain} A ${wanIp ?? "<your WAN IP>"}`;
 
   // T5.5: mirrored read-only onto tier1's setup page (via GET

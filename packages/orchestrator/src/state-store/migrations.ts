@@ -121,6 +121,13 @@ export const MIGRATIONS: Migration[] = [
         );
     `,
   },
+  {
+    id: 4,
+    // The MAC that goes with an owner's address, so a pinned container
+    // keeps the same MAC across recreation (routers that bind a
+    // port-forward to a device key it by MAC). Null = derive from the IP.
+    sql: `ALTER TABLE ipam_allocations ADD COLUMN mac TEXT;`,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

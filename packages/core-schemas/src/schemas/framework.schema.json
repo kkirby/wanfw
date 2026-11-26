@@ -44,6 +44,16 @@
               "type": "string",
               "pattern": "^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}$",
               "description": "Your LAN's gateway IP, e.g. '192.168.1.1'."
+            },
+            "subnet": {
+              "type": "string",
+              "pattern": "^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}/(3[0-2]|[12]?[0-9])$",
+              "description": "Your whole LAN's CIDR, e.g. '192.168.1.0/24' or '10.0.0.0/16'. Defaults to the /24 containing the gateway when omitted."
+            },
+            "proxyIp": {
+              "type": "string",
+              "pattern": "^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}$",
+              "description": "Pin the proxy to exactly this LAN address (the one your router forwards to). Omit to let wanfw pick one from reservedCidr -- or keep the one an existing proxy already has."
             }
           },
           "required": ["parent", "reservedCidr", "gateway"],

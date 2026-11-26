@@ -94,9 +94,24 @@ If the plan touches something the framework classifies catastrophic (a Docker so
 - A **reserved CIDR slice** outside your router's DHCP pool and not otherwise in use (e.g. `192.168.1.240/29` gives you 6 usable addresses) -- check your router's DHCP range first.
 - Your **LAN gateway IP** (also visible in `ip route`).
 
-Known constraint: two macvlan networks cannot share the same parent interface, subnet, *and* gateway. If you already run other macvlan infrastructure on this VLAN, either point wanfw's reserved slice at a genuinely free range within the *same* declared subnet, or use bridge mode instead. `wanfwctl doctor` (§7) will surface a real Docker daemon error here, not a silent failure, if this ever collides.
+If your LAN isn't a `/24` (e.g. `10.0.0.0/16`), add `"subnet": "10.0.0.0/16"` under `network.macvlan` in the framework document (`wanfwctl framework show`, edit, `wanfwctl framework set`); without it wanfw assumes the `/24` containing your gateway.
 
-**Hairpin caveat**: in macvlan mode, the Docker host itself generally cannot reach the macvlan proxy's IP directly (a well-known Linux macvlan limitation, not a wanfw bug) -- other LAN devices can. If you need the host itself to reach your own exposed services, either use bridge mode, or set up a macvlan shim interface on the host (standard Docker macvlan documentation covers this; out of scope here since it's a host-networking change, not a wanfw one).
+**Finding the proxy's address.** `wanfwctl status` prints it, together with the exact router forward lines:
+
+```
+Proxy exposure: network-macvlan (macvlan on eth0)
+  proxy container: running
+  proxy address:   192.168.1.240 (pinned)  MAC 02:42:c0:a8:01:f0
+  forward on your router:
+    WAN:443 -> 192.168.1.240:443
+    WAN:80 -> 192.168.1.240:80
+```
+
+The same information is in tier1 and in `wanfwctl doctor`'s `exposure` check. The address is **pinned**: wanfw creates the proxy at exactly that IP and MAC every time, so recreating the proxy (adding a service, upgrading, restarting) never moves it out from under your port-forward. If you upgraded from a version that didn't pin, wanfw keeps whatever address the running proxy already had. To choose the address yourself, set `"proxyIp": "192.168.1.245"` under `network.macvlan`.
+
+Known constraint: two macvlan networks cannot share the same parent interface, subnet, *and* gateway. If you already run other macvlan infrastructure on this LAN (Docker returns `Address already in use` for the gateway), either reuse that interface through a VLAN sub-interface, or use bridge mode. `wanfwctl doctor` (§7) surfaces the real Docker daemon error here, not a silent failure.
+
+**Hairpin caveat**: in macvlan mode, the Docker host itself cannot reach the macvlan proxy's IP directly (a Linux macvlan limitation, not a wanfw bug) -- other LAN devices can, so test from your phone or laptop. To reach it from the host anyway, add a shim interface (`wanfwctl doctor`'s `macvlan-hairpin-note` prints the exact commands for your interface).
 
 ## 6. Removing a service
 

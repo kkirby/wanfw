@@ -25,6 +25,7 @@ import { listCerts, rollbackCert } from "./certs/store.js";
 import { validateEnvelope } from "./desired-state/index.js";
 import type { DockerClient } from "./execute/docker-client.js";
 import { runDoctorChecks } from "./doctor.js";
+import { readExposureStatus } from "./execute/exposure.js";
 
 /** Mutable holder so `key import`/`key rotate` can swap the live manager instance. */
 export interface SigningKeyHolder {
@@ -78,9 +79,11 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
     bundlesDir: deps.bundlesDir,
   });
 
+  // `exposure`: where the proxy is actually reachable, so `wanfwctl status`
+  // answers "what do I forward my router to?" without asking Docker.
   router.register("GET", "/status", async () => ({
     status: 200,
-    body: heartbeat.current,
+    body: { ...heartbeat.current, exposure: await readExposureStatus(deps.statusDir) },
   }));
 
   router.register("GET", "/key", async () => ({

@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { adminRequest, AdminSocketUnreachableError } from "./admin-client.js";
 import { EXIT_CODES } from "./exit-codes.js";
 import { runInit } from "./init.js";
+import { formatStatus, type StatusBody } from "./format-status.js";
 
 export interface CliDeps {
   adminSocketPath: string;
@@ -118,10 +119,11 @@ export function buildProgram(deps: CliDeps): Command {
 
   program
     .command("status")
-    .description("Show orchestrator heartbeat state")
-    .action(async () => {
+    .description("Show framework health and where the proxy is reachable (what to forward your router to)")
+    .option("--json", "print the raw status document")
+    .action(async (opts: { json?: boolean }) => {
       await withAdminRequest(deps, "GET", "/status", undefined, (body) => {
-        deps.stdout(JSON.stringify(body, null, 2));
+        deps.stdout(opts.json ? JSON.stringify(body, null, 2) : formatStatus(body as StatusBody));
       });
     });
 

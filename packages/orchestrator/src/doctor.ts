@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import type { StateStore } from "./state-store/store.js";
 import type { DockerClient } from "./execute/docker-client.js";
-import { PROXY_CONTAINER_NAME } from "./execute/proxy-container.js";
+import { EXPOSURE_NETWORK_NAME, PROXY_CONTAINER_NAME, PROXY_IPAM_OWNER, PROXY_IPAM_RANGE } from "./execute/proxy-container.js";
 
 export type DoctorStatus = "pass" | "fail" | "warn" | "info" | "skip";
 
@@ -134,6 +134,16 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
     }
   }
 
+  // 3b. Exposure: the network the proxy is published on, and (macvlan) the
+  // address it actually has versus the one wanfw allocated for it.
+  if (docker) {
+    try {
+      checks.push(await exposureCheck(docker, deps.store, networkProvider));
+    } catch (err) {
+      checks.push({ name: "exposure", status: "fail", message: `could not inspect the exposure network: ${(err as Error).message}` });
+    }
+  }
+
   // 4. macvlan capability probe (only when macvlan is the bound provider).
   if (networkProvider === "network-macvlan") {
     const parent = framework.spec?.network?.macvlan?.parent;
@@ -152,7 +162,7 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
     checks.push({
       name: "macvlan-hairpin-note",
       status: "info",
-      message: "macvlan is active: the host itself cannot reach the proxy's dedicated IP without a shim interface (see the plan's own operatorInstructions for the exact `ip link add ... type macvlan` recipe). This affects operator debugging only -- health checks and reloads run over the service networks, never the exposure IP.",
+      message: `macvlan is active: this host itself cannot reach the proxy's dedicated IP (a macvlan parent can't talk to its own children) -- test from another device on the LAN. To reach it from the host anyway, add a shim: ip link add macvlan-shim link ${framework.spec?.network?.macvlan?.parent ?? "<parent>"} type macvlan mode bridge && ip addr add <a-free-LAN-IP>/32 dev macvlan-shim && ip link set macvlan-shim up && ip route add <proxy-IP>/32 dev macvlan-shim. Health checks and reloads never use the exposure IP, so this only affects your own debugging.`,
     });
   } else {
     checks.push({ name: "macvlan-probe", status: "skip", message: `network provider is '${networkProvider ?? "unset"}', not network-macvlan` });
@@ -212,4 +222,37 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
   }
 
   return checks;
+}
+
+async function exposureCheck(docker: DockerClient, store: StateStore, networkProvider: string | undefined): Promise<DoctorCheck> {
+  const network = await docker.inspectNetwork(EXPOSURE_NETWORK_NAME);
+  if (!network) return { name: "exposure", status: "fail", message: `${EXPOSURE_NETWORK_NAME} doesn't exist yet -- check \`wanfwctl status\`` };
+  const wantDriver = networkProvider === "network-macvlan" ? "macvlan" : "bridge";
+  if (network.driver !== wantDriver) {
+    return {
+      name: "exposure",
+      status: "fail",
+      message: `${EXPOSURE_NETWORK_NAME} is a ${network.driver} network but ${networkProvider ?? "the provider"} needs ${wantDriver}; the next reconcile recreates it (if it doesn't, check \`wanfwctl status\` for the reason)`,
+    };
+  }
+  const proxy = await docker.inspectContainer(PROXY_CONTAINER_NAME);
+  const attachment = proxy?.networks[EXPOSURE_NETWORK_NAME];
+  if (!attachment) return { name: "exposure", status: "fail", message: `wanfw-proxy isn't attached to ${EXPOSURE_NETWORK_NAME}` };
+  if (wantDriver === "bridge") {
+    return { name: "exposure", status: "pass", message: "proxy published on this host's ports 443/80 -- forward WAN:443 and WAN:80 to this host's LAN IP" };
+  }
+  const allocated = store.getOwnerAllocation(PROXY_IPAM_RANGE, PROXY_IPAM_OWNER)?.ip;
+  if (!attachment.ipv4) return { name: "exposure", status: "fail", message: "wanfw-proxy has no address on the macvlan network" };
+  if (allocated && attachment.ipv4 !== allocated) {
+    return {
+      name: "exposure",
+      status: "warn",
+      message: `wanfw-proxy is at ${attachment.ipv4} but wanfw allocated ${allocated}; the next reconcile re-pins it to ${allocated} -- forward your router there (or pin ${attachment.ipv4} with framework network.macvlan.proxyIp)`,
+    };
+  }
+  return {
+    name: "exposure",
+    status: attachment.pinnedIpv4 ? "pass" : "warn",
+    message: `forward WAN:443 and WAN:80 to ${attachment.ipv4}${attachment.pinnedIpv4 ? " (pinned)" : " -- not pinned yet; the next reconcile pins it at this address"}`,
+  };
 }
