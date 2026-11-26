@@ -15,6 +15,7 @@ import type { DockerClient } from "./execute/docker-client.js";
 import type { PluginConnectionHolder } from "./admin-socket.js";
 import { runDoctorChecks } from "./doctor.js";
 import { readExposureStatus } from "./execute/exposure.js";
+import type { ReconcileOutcome } from "./reconciler/types.js";
 
 /**
  * Status socket (§2.2): read-only, pure validation, and two nudge-class
@@ -39,6 +40,7 @@ export const STATUS_SOCKET_ROUTE_ALLOWLIST: ReadonlyArray<{ method: string; path
   { method: "GET", path: "/status/plugins" },
   { method: "GET", path: "/status/plugins/:id" },
   { method: "GET", path: "/status/exposure" },
+  { method: "GET", path: "/status/runs" },
   { method: "GET", path: "/schema" },
   { method: "GET", path: "/approvals/pending" },
   { method: "POST", path: "/validate" },
@@ -86,6 +88,8 @@ export function buildStatusSocketRouter(
     dockerSocketPath?: string;
     probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
     onNudge?: () => void;
+    /** The reconcile engine's most recent run outcomes, newest first. */
+    recentRuns?: (limit: number) => ReconcileOutcome[];
     /** Fired after POST /certs/:name/force-retry clears the renewal backoff -- main.ts wires this to its own reconcile-trigger source, same pattern as onNudge. */
     onCertForceRetry?: () => void;
   },
@@ -105,6 +109,24 @@ export function buildStatusSocketRouter(
     return exposure
       ? { status: 200, body: exposure }
       : { status: 404, body: { error: "not_found", message: "no exposure status yet -- the first reconcile hasn't reached the proxy" } };
+  });
+
+  // Recent reconcile runs (newest first): phase, triggers, timings, failing
+  // services, and -- for runs that reached EXECUTE -- the journaled steps,
+  // so "what did wanfw just do?" has an answer without reading logs.
+  router.register("GET", "/status/runs", async ({ req }) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit")) || 10));
+    const runs = (extra?.recentRuns?.(limit) ?? []).map((run) => ({
+      ...run,
+      steps: run.executedPlanId && extra?.store
+        ? extra.store
+            .listJournal(run.executedPlanId)
+            .slice(0, 200)
+            .map((row) => ({ step: row.step, ts: row.ts, result: safeJson(row.result) }))
+        : [],
+    }));
+    return { status: 200, body: { runs } };
   });
 
   router.register("GET", "/status/services", async () => {
@@ -345,4 +367,12 @@ export function buildStatusSocketRouter(
   });
 
   return router;
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }

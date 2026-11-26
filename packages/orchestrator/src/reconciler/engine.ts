@@ -1,5 +1,8 @@
 import type { Logger } from "../logger.js";
-import type { NamedStage, ReconcileOutcome, ReconcileRunContext, StageError } from "./types.js";
+import { serviceErrors, type NamedStage, type ReconcileOutcome, type ReconcileRunContext, type StageError } from "./types.js";
+
+/** How many recent run outcomes the engine keeps in memory (GET /status/runs). */
+const RECENT_OUTCOMES = 50;
 
 export interface ReconcileEngineOptions {
   stages: NamedStage[];
@@ -30,6 +33,7 @@ export class ReconcileEngine {
   private pendingRerun = false;
   private runCount = 0;
   private pendingSources: string[] = [];
+  private recent: ReconcileOutcome[] = [];
 
   constructor(options: ReconcileEngineOptions) {
     this.stages = options.stages;
@@ -39,6 +43,11 @@ export class ReconcileEngine {
 
   getRunCount(): number {
     return this.runCount;
+  }
+
+  /** The most recent run outcomes, newest first. */
+  recentOutcomes(limit = RECENT_OUTCOMES): ReconcileOutcome[] {
+    return this.recent.slice(0, limit);
   }
 
   /** Schedules a reconcile. Safe to call from any trigger source, any number of times. */
@@ -64,41 +73,75 @@ export class ReconcileEngine {
     const triggers = this.pendingSources.splice(0);
     const startedAt = new Date().toISOString();
     const ctx: ReconcileRunContext = {};
-    let lastError: StageError | undefined;
+    let fatal: StageError | undefined;
+    const stageDurationsMs: Record<string, number> = {};
 
+    // A stage returning ok:false is a FRAMEWORK failure (bad framework doc,
+    // pluginhost unreachable, proxy can't be created): every later stage is
+    // skipped except `finally` ones (OBSERVE). A single service's failure is
+    // recorded in ctx.serviceErrors by the stage instead, and the run goes
+    // on for everyone else.
     for (const stage of this.stages) {
+      if (fatal && !stage.finally) continue;
+      const started = Date.now();
       let result;
       try {
         result = await stage.run(ctx);
       } catch (err) {
         result = { ok: false, error: { stage: stage.name, message: (err as Error).message } };
       }
+      stageDurationsMs[stage.name] = Date.now() - started;
       if (!result.ok) {
-        lastError = result.error;
         this.log.warn("reconcile stage failed", { stage: stage.name, error: result.error });
-        break;
+        fatal ??= result.error;
       }
     }
 
     // A stage can flag a non-fatal degradation (T4.6: a served cert with
     // fewer than ESCALATE_WITHIN_DAYS left) via ctx.degraded/ctx.degradedReason
     // without failing the pipeline -- everything still reconciled
-    // successfully, it's just running on borrowed time.
+    // successfully, it's just running on borrowed time. Failing services
+    // degrade the framework the same way.
     //
     // A successful run with no framework document at all is pre-init, not
     // "live" -- every stage no-ops without one, and reporting `live` here
     // made `wanfwctl init` announce "proxy is up" before anything existed.
-    const degraded = !lastError && ctx.degraded === true;
-    const preInit = !lastError && !(ctx.desiredState as { framework?: unknown } | undefined)?.framework;
-    const base = { startedAt, completedAt: new Date().toISOString(), runCount: this.runCount, triggers };
-    const outcome: ReconcileOutcome = lastError
-      ? { ...base, phase: "error", lastError }
+    const failing = [...serviceErrors(ctx).values()];
+    const preInit = !fatal && !(ctx.desiredState as { framework?: unknown } | undefined)?.framework;
+    const degradedReason = ctx.degraded === true ? (ctx.degradedReason as StageError | undefined) : undefined;
+    const servicesSummary: StageError | undefined =
+      failing.length > 0
+        ? {
+            stage: "services",
+            message: `${failing.length} service(s) failing: ${failing.map((e) => `${e.serviceId} (${e.stage}: ${e.message})`).join("; ")}`,
+          }
+        : undefined;
+    const base = {
+      startedAt,
+      completedAt: new Date().toISOString(),
+      runCount: this.runCount,
+      triggers,
+      serviceErrors: failing,
+      stageDurationsMs,
+      ...(typeof ctx.executedPlanId === "string" ? { executedPlanId: ctx.executedPlanId } : {}),
+    };
+    const outcome: ReconcileOutcome = fatal
+      ? { ...base, phase: "error", lastError: fatal }
       : preInit
         ? { ...base, phase: "pending-init" }
-        : degraded
-          ? { ...base, phase: "degraded", lastError: ctx.degradedReason as StageError }
+        : degradedReason || servicesSummary
+          ? {
+              ...base,
+              phase: "degraded",
+              lastError:
+                degradedReason && servicesSummary
+                  ? { stage: degradedReason.stage, message: `${degradedReason.message}; ${servicesSummary.message}` }
+                  : (degradedReason ?? servicesSummary)!,
+            }
           : { ...base, phase: "live" };
 
+    this.recent.unshift(outcome);
+    this.recent.length = Math.min(this.recent.length, RECENT_OUTCOMES);
     this.onOutcome?.(outcome);
   }
 }

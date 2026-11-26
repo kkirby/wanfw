@@ -1,6 +1,16 @@
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
 import type { JsonValue } from "@wanfw/core-schemas";
-import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
+import { recordServiceError, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
+
+/** RFC 1123 hostname: dot-separated labels of letters/digits/hyphens, no leading/trailing hyphen, at most 253 chars. */
+const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+/** Why a hostname can't be routed, or undefined if it can. Checked in core because one bad hostname makes the proxy reject the ENTIRE rendered config. */
+export function hostnameProblem(hostname: unknown): string | undefined {
+  if (typeof hostname !== "string" || hostname === "") return "has no expose.hostname";
+  if (!HOSTNAME_RE.test(hostname)) return `hostname '${hostname}' is not a valid DNS name`;
+  return undefined;
+}
 
 export interface PluginInvokeResult {
   ok: boolean;
@@ -117,24 +127,24 @@ export function buildPlanStage(deps: PlanStageDeps): NamedStage {
         graph.networkPlan = res.result;
       }
 
-      for (const service of desiredState.services.values()) {
-        const pluginId = boundDeployPluginId(service);
-        if (!pluginId) {
-          return { ok: false, error: { stage: "plan", plugin: service.id, message: `service ${service.id} has no deploy plugin bound` } };
-        }
-        const res = await deps.invokePlugin(pluginId, "deploy.plan", {
-          service: service.spec as Record<string, JsonValue>,
-          context: { serviceId: service.id },
-        });
-        if (!res.ok) {
-          return {
-            ok: false,
-            error: { stage: "plan", plugin: pluginId, message: res.error?.message ?? `deploy.plan failed for ${service.id}` },
-          };
-        }
-        graph.servicePlans[service.id] = res.result;
-
+      // Per service, never fatal: a service whose plan fails is recorded in
+      // ctx.serviceErrors and left out of servicePlans (so nothing
+      // downstream deploys it), while the rest of the run proceeds.
+      // Its route stays as long as its hostname is valid -- its existing
+      // container (if any) keeps serving under the last good config.
+      const hostnameOwners = new Map<string, string>();
+      for (const service of [...desiredState.services.values()].sort((a, b) => a.id.localeCompare(b.id))) {
         const expose = serviceExpose(service);
+        const problem =
+          hostnameProblem(expose.hostname) ??
+          (hostnameOwners.has(expose.hostname.toLowerCase())
+            ? `hostname '${expose.hostname}' is already used by service '${hostnameOwners.get(expose.hostname.toLowerCase())}'`
+            : undefined);
+        if (problem) {
+          recordServiceError(ctx, { serviceId: service.id, stage: "plan", message: problem });
+          continue;
+        }
+        hostnameOwners.set(expose.hostname.toLowerCase(), service.id);
         graph.routes.push({
           serviceId: service.id,
           hostname: expose.hostname,
@@ -142,6 +152,26 @@ export function buildPlanStage(deps: PlanStageDeps): NamedStage {
           backendProtocol: expose.backendProtocol,
         });
         graph.certRequirements.names.push(expose.hostname);
+
+        const pluginId = boundDeployPluginId(service);
+        if (!pluginId) {
+          recordServiceError(ctx, { serviceId: service.id, stage: "plan", message: "no deploy plugin bound" });
+          continue;
+        }
+        const res = await deps.invokePlugin(pluginId, "deploy.plan", {
+          service: service.spec as Record<string, JsonValue>,
+          context: { serviceId: service.id },
+        });
+        if (!res.ok) {
+          recordServiceError(ctx, {
+            serviceId: service.id,
+            stage: "plan",
+            plugin: pluginId,
+            message: res.error?.message ?? "deploy.plan failed",
+          });
+          continue;
+        }
+        graph.servicePlans[service.id] = res.result;
       }
 
       graph.routes.sort((a, b) => a.serviceId.localeCompare(b.serviceId));

@@ -1,7 +1,7 @@
 import type { StateStore } from "../state-store/store.js";
 import type { DesiredState } from "../desired-state/index.js";
 import { validateContainerSpec, loadGrantsForPlugin, type ContainerSpec } from "../validate/index.js";
-import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
+import { recordServiceError, serviceFailed, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
 
 export interface ValidateStageDeps {
@@ -34,24 +34,27 @@ export function buildValidateStage(deps: ValidateStageDeps): NamedStage {
 
       const classifications: Record<string, { tier: string; projectionHash?: string }> = {};
 
+      // Per service: a violation fails only that service (it gets no
+      // classification, and EXECUTE deploys nothing without one).
       for (const [serviceId, servicePlan] of Object.entries(planGraph.servicePlans)) {
+        if (serviceFailed(ctx, serviceId)) continue;
         const pluginId = boundDeployPluginId(desiredState, serviceId);
         if (!pluginId) {
-          return { ok: false, error: { stage: "validate", plugin: serviceId, message: `service ${serviceId} has no deploy plugin bound` } };
+          recordServiceError(ctx, { serviceId, stage: "validate", message: "no deploy plugin bound" });
+          continue;
         }
         const grants = loadGrantsForPlugin(deps.store, pluginId);
         const result = validateContainerSpec(serviceId, servicePlan as ContainerSpec, grants);
 
         if (!result.ok) {
-          const first = result.violations[0]!;
-          return {
-            ok: false,
-            error: {
-              stage: "validate",
-              plugin: pluginId,
-              message: `service ${serviceId}: ${first.message}`,
-            },
-          };
+          const [first, ...rest] = result.violations;
+          recordServiceError(ctx, {
+            serviceId,
+            stage: "validate",
+            plugin: pluginId,
+            message: `${first!.message}${rest.length > 0 ? ` (and ${rest.length} more violation${rest.length > 1 ? "s" : ""})` : ""}`,
+          });
+          continue;
         }
 
         classifications[serviceId] = { tier: result.tier, projectionHash: result.projectionHash };

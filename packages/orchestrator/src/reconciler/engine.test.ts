@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createLogger } from "../logger.js";
 import { ReconcileEngine } from "./engine.js";
-import type { NamedStage, ReconcileOutcome } from "./types.js";
+import { recordServiceError, type NamedStage, type ReconcileOutcome } from "./types.js";
 
 function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
   let resolve!: (v: T) => void;
@@ -195,5 +195,56 @@ describe("ReconcileEngine", () => {
       [2, ["timer", "nudge"]],
     ]);
     expect(Date.parse(outcomes[1]!.completedAt)).toBeGreaterThanOrEqual(Date.parse(outcomes[1]!.startedAt));
+  });
+
+  it("a fatal failure skips the remaining stages EXCEPT finally ones (OBSERVE always rewrites status)", async () => {
+    const order: string[] = [];
+    const engine = new ReconcileEngine({
+      stages: [
+        loadInitialized,
+        { name: "plan", run: async () => (order.push("plan"), { ok: false, error: { stage: "plan", message: "pluginhost unreachable" } }) },
+        { name: "execute", run: async () => (order.push("execute"), { ok: true }) },
+        { name: "observe", finally: true, run: async () => (order.push("observe"), { ok: true }) },
+      ],
+      log: createLogger("test"),
+    });
+    const outcomes: ReconcileOutcome[] = [];
+    (engine as unknown as { onOutcome: (o: ReconcileOutcome) => void }).onOutcome = (o) => outcomes.push(o);
+    await engine.trigger("test");
+    expect(order).toEqual(["plan", "observe"]);
+    expect(outcomes[0]).toMatchObject({ phase: "error", lastError: { stage: "plan", message: "pluginhost unreachable" } });
+    expect(Object.keys(outcomes[0]!.stageDurationsMs)).toEqual(["load", "plan", "observe"]);
+  });
+
+  it("failing services degrade the framework (with a summary) instead of failing it", async () => {
+    const outcomes: ReconcileOutcome[] = [];
+    const engine = new ReconcileEngine({
+      stages: [
+        loadInitialized,
+        {
+          name: "plan",
+          run: async (ctx) => {
+            recordServiceError(ctx, { serviceId: "jellyfin", stage: "plan", plugin: "deploy-docker", message: "boom" });
+            return { ok: true };
+          },
+        },
+      ],
+      log: createLogger("test"),
+      onOutcome: (o) => outcomes.push(o),
+    });
+    await engine.trigger("test");
+    expect(outcomes[0]).toMatchObject({
+      phase: "degraded",
+      lastError: { stage: "services", message: "1 service(s) failing: jellyfin (plan: boom)" },
+      serviceErrors: [{ serviceId: "jellyfin", stage: "plan", plugin: "deploy-docker", message: "boom" }],
+    });
+  });
+
+  it("keeps recent outcomes, newest first", async () => {
+    const engine = new ReconcileEngine({ stages: [loadInitialized], log: createLogger("test") });
+    await engine.trigger("a");
+    await engine.trigger("b");
+    expect(engine.recentOutcomes().map((o) => o.triggers)).toEqual([["b"], ["a"]]);
+    expect(engine.recentOutcomes(1)).toHaveLength(1);
   });
 });

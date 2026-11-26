@@ -7,6 +7,7 @@ export interface StatusBody {
   lastSuccessAt?: string;
   runCount?: number;
   lastTrigger?: string;
+  serviceErrorCount?: number;
   lastError?: { stage?: string; plugin?: string; message?: string };
   exposure?: ExposureBody | null;
 }
@@ -45,6 +46,9 @@ export function formatStatus(body: StatusBody, now: Date = new Date()): string {
       (body.runCount !== undefined ? ` (run #${body.runCount}${body.lastTrigger ? `, triggered by ${body.lastTrigger}` : ""})` : ""),
   );
   if (body.lastSuccessAt && body.lastSuccessAt !== body.lastRunAt) lines.push(`  last success:   ${ago(body.lastSuccessAt, now)}`);
+  if (body.serviceErrorCount) {
+    lines.push(`  services failing: ${body.serviceErrorCount} (the rest reconciled normally)`);
+  }
   if (body.lastError) {
     const where = [body.lastError.stage, body.lastError.plugin].filter(Boolean).join("/");
     lines.push(`  ${phase === "degraded" ? "warning" : "error"}: ${where ? `[${where}] ` : ""}${body.lastError.message ?? "unknown"}`);

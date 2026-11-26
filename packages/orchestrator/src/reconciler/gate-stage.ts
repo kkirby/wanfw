@@ -2,7 +2,7 @@ import { computePowerfulProjectionHash, type PowerfulProjectionInput } from "@wa
 import type { StateStore } from "../state-store/store.js";
 import type { DesiredState } from "../desired-state/index.js";
 import type { ContainerSpec } from "../validate/index.js";
-import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
+import { serviceFailed, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
 
 export interface GatedService {
@@ -13,6 +13,8 @@ export interface GatedService {
   approved: boolean;
   /** T6.1: unmissable banner lines for catastrophic grants and/or tier1 self-exposure (ADR-4, ADR-7); empty when neither applies. */
   banners: string[];
+  /** Carried over from an earlier run because this service failed before GATE this time -- shown so a pending approval doesn't vanish over an unrelated transient failure. */
+  stale?: boolean;
 }
 
 /** Mutable holder so the admin/status sockets can read the latest GATE snapshot without re-running the pipeline. */
@@ -137,6 +139,16 @@ export function buildGateStage(deps: GateStageDeps, holder: GateSnapshotHolder):
           approved,
           banners,
         });
+      }
+
+      // A service that failed upstream this run wasn't re-gated: keep its
+      // previous gate entry (marked stale) rather than letting a pending
+      // approval disappear from the approvals list over an unrelated
+      // transient failure. EXECUTE skips failed services regardless.
+      for (const [serviceId, previous] of holder.services) {
+        if (!services.has(serviceId) && serviceFailed(ctx, serviceId) && desiredState.services.has(serviceId)) {
+          services.set(serviceId, { ...previous, stale: true });
+        }
       }
 
       holder.services = services;

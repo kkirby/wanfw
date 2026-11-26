@@ -3,7 +3,8 @@ import { join } from "node:path";
 import type { StateStore } from "../state-store/store.js";
 import { loadDesiredState, type DesiredState } from "../desired-state/index.js";
 import { resolveDependencies, type FrameworkSpec } from "../dependency-resolution/index.js";
-import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
+import { basename } from "node:path";
+import { recordServiceError, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 import type { Logger } from "../logger.js";
 import { applyPinnedProxyIp } from "../execute/exposure.js";
 
@@ -63,16 +64,29 @@ export function buildLoadStage(deps: CoreStagesDeps): NamedStage {
             deps.log?.info("proxy address pinned from framework.spec.network.macvlan.proxyIp", { component: "reconcile" });
           }
         }
-        if (desiredState.errors.length > 0) {
-          return {
-            ok: false,
-            error: {
-              stage: "load",
-              message: `${desiredState.errors.length} document(s) failed to load: ${desiredState.errors
-                .map((e) => e.message)
-                .join("; ")}`,
-            },
-          };
+        // A broken SERVICE document fails only that service: it's recorded
+        // (and its id remembered, so OBSERVE neither garbage-collects its
+        // running container nor drops its status) and the run goes on for
+        // everyone else. It used to fail the whole run. Anything else that
+        // won't load -- the framework doc, a plugin config doc, an
+        // unreadable directory -- is still fatal.
+        const unloadable = new Set<string>();
+        const fatal: string[] = [];
+        const servicesDir = join(deps.desiredDir, "services");
+        for (const e of desiredState.errors) {
+          if (!e.fatal && e.sourcePath.startsWith(`${servicesDir}/`) && e.sourcePath.endsWith(".json")) {
+            const serviceId = basename(e.sourcePath, ".json");
+            unloadable.add(serviceId);
+            recordServiceError(ctx, { serviceId, stage: "load", message: `${basename(e.sourcePath)}: ${e.message}` });
+          } else {
+            fatal.push(`${e.sourcePath}: ${e.message}`);
+          }
+        }
+        ctx.unloadableServiceIds = unloadable;
+        // GC must not act on a partial picture of desired state.
+        ctx.gcUnsafe = desiredState.errors.length > 0;
+        if (fatal.length > 0) {
+          return { ok: false, error: { stage: "load", message: `${fatal.length} document(s) failed to load: ${fatal.join("; ")}` } };
         }
         return { ok: true };
       } catch (err) {

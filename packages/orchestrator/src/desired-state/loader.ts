@@ -16,6 +16,8 @@ export interface LoadedDocument {
 export interface DocumentError {
   sourcePath: string;
   message: string;
+  /** The whole directory couldn't be read (not just one document). */
+  fatal?: boolean;
 }
 
 export interface DesiredState {
@@ -95,9 +97,20 @@ async function loadOneDocument(path: string): Promise<{ doc?: LoadedDocument; er
   return validateEnvelope(raw, path);
 }
 
+/**
+ * A missing directory means "no documents of this kind" -- but any OTHER
+ * read failure (permissions, I/O error, a volume that didn't mount) must
+ * not, or OBSERVE's GC would treat every service as deleted and remove
+ * every container.
+ */
 async function listJsonFiles(dir: string): Promise<string[]> {
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  return entries.filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => join(dir, e.name));
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => join(dir, e.name));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`could not list ${dir}: ${(err as Error).message}`);
+  }
 }
 
 /**
@@ -120,14 +133,26 @@ export async function loadDesiredState(desiredDir: string, frameworkRaw?: unknow
     else if (frameworkResult.error) state.errors.push(frameworkResult.error);
   }
 
-  const serviceFiles = await listJsonFiles(join(desiredDir, "services"));
+  let serviceFiles: string[];
+  try {
+    serviceFiles = await listJsonFiles(join(desiredDir, "services"));
+  } catch (err) {
+    state.errors.push({ sourcePath: join(desiredDir, "services"), message: (err as Error).message, fatal: true });
+    serviceFiles = [];
+  }
   for (const path of serviceFiles) {
     const result = await loadOneDocument(path);
     if (result.doc) state.services.set(result.doc.id, result.doc);
     else if (result.error) state.errors.push(result.error);
   }
 
-  const pluginFiles = await listJsonFiles(join(desiredDir, "plugins"));
+  let pluginFiles: string[];
+  try {
+    pluginFiles = await listJsonFiles(join(desiredDir, "plugins"));
+  } catch (err) {
+    state.errors.push({ sourcePath: join(desiredDir, "plugins"), message: (err as Error).message, fatal: true });
+    pluginFiles = [];
+  }
   for (const path of pluginFiles) {
     const result = await loadOneDocument(path);
     if (result.doc) state.pluginConfigs.set(result.doc.id, result.doc);

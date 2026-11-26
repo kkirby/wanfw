@@ -34,9 +34,9 @@ RESERVED="10.123.0.240/29"
 
 cleanup() {
   echo "==> Tearing down"
-  ./wanfwctl uninstall --yes >/dev/null 2>&1 || docker rm -f wanfw-proxy wanfw_echo >/dev/null 2>&1 || true
+  ./wanfwctl uninstall --yes >/dev/null 2>&1 || docker rm -f wanfw-proxy wanfw_echo wanfw_broken >/dev/null 2>&1 || true
   docker compose -f docker-compose.yml down -v >/dev/null 2>&1 || true
-  docker network rm wanfw_exposure wanfw_svc_echo >/dev/null 2>&1 || true
+  docker network rm wanfw_exposure wanfw_svc_echo wanfw_svc_broken >/dev/null 2>&1 || true
   if [ -n "$CREATED_PARENT" ]; then sudo ip link del "$PARENT" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
@@ -76,7 +76,7 @@ EOF
 )
 echo "$FRAMEWORK_DOC" | ./wanfwctl framework set >/dev/null
 
-echo "==> [1/4] Waiting for the proxy to come up pinned on the macvlan network (up to 3min)"
+echo "==> [1/5] Waiting for the proxy to come up pinned on the macvlan network (up to 3min)"
 STATUS=""
 for _ in $(seq 1 90); do
   STATUS=$(./wanfwctl status --json 2>/dev/null || echo '{}')
@@ -99,7 +99,7 @@ else
   fail "wanfw_exposure driver is '$DRIVER', not macvlan"
 fi
 
-echo "==> [2/4] wanfwctl status names the router forward target"
+echo "==> [2/5] wanfwctl status names the router forward target"
 HUMAN=$(./wanfwctl status 2>&1 || true)
 if echo "$HUMAN" | grep -q "WAN:443 -> $DOCKER_IP:443"; then
   pass "status prints 'WAN:443 -> $DOCKER_IP:443'"
@@ -110,7 +110,7 @@ fi
 MAC_BEFORE=$(docker inspect -f '{{(index .NetworkSettings.Networks "wanfw_exposure").MacAddress}}' wanfw-proxy 2>/dev/null || echo "")
 PROXY_ID_BEFORE=$(docker inspect -f '{{.Id}}' wanfw-proxy 2>/dev/null || echo "")
 
-echo "==> [3/4] Adding a service doesn't move -- or even restart -- the proxy"
+echo "==> [3/5] Adding a service doesn't move -- or even restart -- the proxy"
 docker run --rm -v wanfw_wanfw_desired:/desired busybox sh -c "mkdir -p /desired/services && cat > /desired/services/echo.json <<EOF
 {
   \"schemaVersion\": 1,
@@ -147,7 +147,7 @@ else
   fail "the proxy isn't attached to the new service's network"
 fi
 
-echo "==> [4/4] An orchestrator restart doesn't move the proxy either"
+echo "==> [4/5] An orchestrator restart doesn't move the proxy either"
 docker restart wanfw-orchestrator >/dev/null
 sleep 20
 IP_RESTART=$(docker inspect -f '{{(index .NetworkSettings.Networks "wanfw_exposure").IPAddress}}' wanfw-proxy 2>/dev/null || echo "")
@@ -155,6 +155,42 @@ if [ "$IP_RESTART" = "$DOCKER_IP" ]; then
   pass "proxy still at $IP_RESTART after an orchestrator restart"
 else
   fail "proxy moved across an orchestrator restart: $DOCKER_IP -> $IP_RESTART"
+fi
+
+echo "==> [5/5] One broken service doesn't take the others down"
+docker run --rm -i -v wanfw_wanfw_desired:/desired busybox sh -c 'cat > /desired/services/broken.json' <<'JSON'
+{
+  "schemaVersion": 1,
+  "kind": "Service",
+  "metadata": { "id": "broken" },
+  "spec": {
+    "deploy": { "plugin": "deploy-docker", "image": "wanfw-does-not-exist.invalid/nope:latest" },
+    "expose": { "hostname": "broken.macvlan-e2e.test", "backendPort": 80, "backendProtocol": "http" }
+  }
+}
+JSON
+BROKEN_PHASE=""
+for _ in $(seq 1 60); do
+  BROKEN_PHASE=$(docker run --rm -v wanfw_wanfw_status:/status busybox cat /status/services/broken.json 2>/dev/null | json_field 's => s.phase' || true)
+  [ "$BROKEN_PHASE" = "error" ] && break
+  sleep 2
+done
+ECHO_PHASE=$(docker run --rm -v wanfw_wanfw_status:/status busybox cat /status/services/echo.json 2>/dev/null | json_field 's => s.phase' || true)
+FRAMEWORK_PHASE=$(./wanfwctl status --json 2>/dev/null | json_field 's => s.phase' || true)
+if [ "$BROKEN_PHASE" = "error" ]; then
+  pass "the broken service reports phase=error"
+else
+  fail "the broken service's phase is '$BROKEN_PHASE', not error"
+fi
+if [ "$ECHO_PHASE" = "live" ] && docker inspect -f '{{.State.Running}}' wanfw_echo 2>/dev/null | grep -q true; then
+  pass "the healthy service is still live"
+else
+  fail "the healthy service was affected (phase '$ECHO_PHASE')"
+fi
+if [ "$FRAMEWORK_PHASE" = "degraded" ]; then
+  pass "the framework reports degraded (not error) with one failing service"
+else
+  fail "framework phase is '$FRAMEWORK_PHASE', expected degraded"
 fi
 
 echo

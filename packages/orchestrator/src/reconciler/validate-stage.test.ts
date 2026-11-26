@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "../state-store/store.js";
 import { buildValidateStage } from "./validate-stage.js";
+import { serviceErrors, type ReconcileRunContext } from "./types.js";
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
 import type { PlanGraph } from "./plan-stage.js";
-import type { ReconcileRunContext } from "./types.js";
 
 function serviceDoc(id: string, image: string): LoadedDocument {
   return {
@@ -75,7 +75,7 @@ describe("VALIDATE stage", () => {
     expect(validation.jellyfin?.tier).toBe("baseline");
   });
 
-  it("fails the stage when a service's plan touches a device outside its grant's scope (the confused-deputy case, end to end)", async () => {
+  it("fails THAT SERVICE (never deploying it) when its plan touches a device outside its grant's scope (the confused-deputy case, end to end)", async () => {
     const store = await makeStore();
     store.insertGrant({
       plugin_id: "deploy-docker",
@@ -106,12 +106,15 @@ describe("VALIDATE stage", () => {
     };
 
     const stage = buildValidateStage({ store });
-    const result = await stage.run({ desiredState, planGraph });
+    const ctx: ReconcileRunContext = { desiredState, planGraph };
+    const result = await stage.run(ctx);
 
-    expect(result.ok).toBe(false);
-    expect(result.error?.stage).toBe("validate");
-    expect(result.error?.plugin).toBe("deploy-docker");
-    expect(result.error?.message).toMatch(/\/dev\/sda/);
+    expect(result.ok).toBe(true); // the run goes on for other services...
+    const error = serviceErrors(ctx).get("jellyfin");
+    expect(error).toMatchObject({ stage: "validate" });
+    expect(error).toMatchObject({ plugin: "deploy-docker" }); // attributed to its plugin
+    expect((ctx.validation as Record<string, unknown>).jellyfin).toBeUndefined(); // and has no classification, so EXECUTE never deploys it
+    expect(error?.message).toMatch(/\/dev\/sda/);
   });
 
   it("grants are re-fetched from the store, not trusted from any payload -- revoking mid-run changes the outcome", async () => {
@@ -140,7 +143,8 @@ describe("VALIDATE stage", () => {
     expect(before.ok).toBe(true);
 
     store.revokeGrant(grantId);
-    const after = await stage.run({ desiredState, planGraph });
-    expect(after.ok).toBe(false);
+    const afterCtx: ReconcileRunContext = { desiredState, planGraph };
+    await stage.run(afterCtx);
+    expect(serviceErrors(afterCtx).has("jellyfin")).toBe(true);
   });
 });

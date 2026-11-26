@@ -183,6 +183,7 @@ const reconcileEngine = new ReconcileEngine({
       docker: dockerClient,
       statusDir: paths.statusDir,
       hostLanIp: process.env.WANFW_HOST_LAN_IP || undefined,
+      gateSnapshotHolder,
       readCertMeta: (name) => {
         const entry = listCerts(paths.certsDir).find((c) => c.name === name);
         return entry?.meta ? { storedAt: entry.meta.storedAt, names: entry.meta.names } : undefined;
@@ -201,6 +202,8 @@ const reconcileEngine = new ReconcileEngine({
       lastSuccessAt: succeeded ? outcome.completedAt : heartbeatState.current.lastSuccessAt,
       runCount: outcome.runCount,
       lastTrigger: outcome.triggers.join(","),
+      serviceErrorCount: outcome.serviceErrors.length,
+      stageDurationsMs: outcome.stageDurationsMs,
     };
     try {
       stateStore.pruneJournal(JOURNAL_KEEP_ROWS);
@@ -224,6 +227,7 @@ const statusServer: Server = listenOnUnixSocket(
     dockerSocketPath: paths.dockerSocketPath ?? "/var/run/docker.sock",
     probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
     onNudge: () => void reconcileEngine.trigger("nudge"),
+    recentRuns: (limit) => reconcileEngine.recentOutcomes(limit),
     onCertForceRetry: () => void reconcileEngine.trigger("cert-force-retry"),
   }),
   paths.statusSocketPath,

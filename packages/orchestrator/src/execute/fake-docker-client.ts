@@ -69,7 +69,7 @@ export class FakeDockerClient implements DockerClient {
   }
 
   async createVolume(name: string, labels: Record<string, string>) {
-    const info = { name, labels };
+    const info = { name, labels, createdAt: new Date().toISOString() };
     this.volumes.set(name, info);
     return info;
   }

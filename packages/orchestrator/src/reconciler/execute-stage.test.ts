@@ -9,7 +9,7 @@ import { buildObserveStage } from "./observe-stage.js";
 import type { GatedService } from "./gate-stage.js";
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
 import type { PlanGraph } from "./plan-stage.js";
-import type { ReconcileRunContext } from "./types.js";
+import { serviceErrors, type ReconcileRunContext } from "./types.js";
 
 function frameworkDoc(): LoadedDocument {
   return {
@@ -172,8 +172,10 @@ describe("EXECUTE stage (T3.8)", () => {
       return originalCreate(options);
     };
 
-    const first = await stage.run({ desiredState, planGraph } as unknown as ReconcileRunContext);
-    expect(first.ok).toBe(false);
+    const firstCtx = { desiredState, planGraph } as unknown as ReconcileRunContext;
+    const first = await stage.run(firstCtx);
+    expect(first.ok).toBe(true); // a service's own failure is recorded, not fatal to the run
+    expect(serviceErrors(firstCtx).get("jellyfin")?.stage).toBe("execute");
     expect(docker.containers.has("wanfw_jellyfin")).toBe(false);
 
     const second = await stage.run({ desiredState, planGraph } as unknown as ReconcileRunContext);

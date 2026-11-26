@@ -1,5 +1,5 @@
 import { describe, expect, it, afterEach } from "vitest";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "../state-store/store.js";
@@ -7,7 +7,7 @@ import { FakeDockerClient } from "../execute/fake-docker-client.js";
 import { ensureContainer, ensureNetwork, ensureVolume } from "../execute/ensure.js";
 import { buildObserveStage } from "./observe-stage.js";
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
-import type { ReconcileRunContext } from "./types.js";
+import { recordServiceError, type ReconcileRunContext } from "./types.js";
 
 function frameworkDoc(): LoadedDocument {
   return {
@@ -329,5 +329,112 @@ describe("OBSERVE stage (T3.9)", () => {
     } as unknown as ReconcileRunContext);
 
     await expect(readFile(join(statusDir, "services", "kavita.json"), "utf8")).rejects.toThrow();
+  });
+
+  describe("truthful status + safe GC (per-service isolation)", () => {
+    async function readStatus(statusDir: string, id: string) {
+      return JSON.parse(await readFile(join(statusDir, "services", `${id}.json`), "utf8"));
+    }
+
+    async function withContainer(docker: FakeDockerClient, id: string) {
+      await ensureNetwork(docker, `wanfw_svc_${id}`, { service: id, plan: "p" });
+      await ensureContainer(docker, `wanfw_${id}`, { image: `${id}:1`, networks: [`wanfw_svc_${id}`] }, { service: id, plan: "p" });
+    }
+
+    it("a service that failed a stage this run shows phase error with that stage's real message", async () => {
+      const store = await makeStore();
+      const statusDir = await makeStatusDir();
+      const docker = new FakeDockerClient();
+      await withContainer(docker, "jellyfin");
+      const ctx: ReconcileRunContext = {
+        desiredState: { framework: frameworkDoc(), services: new Map([["jellyfin", serviceDoc("jellyfin")]]), pluginConfigs: new Map(), errors: [] },
+      };
+      recordServiceError(ctx, { serviceId: "jellyfin", stage: "validate", plugin: "deploy-docker", message: "device /dev/sda is outside the granted scope" });
+      await buildObserveStage({ store, docker, statusDir }).run(ctx);
+      expect(await readStatus(statusDir, "jellyfin")).toMatchObject({
+        phase: "error",
+        lastError: { stage: "validate", plugin: "deploy-docker", message: "device /dev/sda is outside the granted scope" },
+      });
+    });
+
+    it("a crash-looping or non-zero-exited container is an error with its exit code -- not 'reconciling'; unhealthy is degraded", async () => {
+      const store = await makeStore();
+      const statusDir = await makeStatusDir();
+      const docker = new FakeDockerClient();
+      for (const id of ["crashy", "exited", "sick"]) await withContainer(docker, id);
+      docker.setContainerState("wanfw_crashy", "restarting", { restartCount: 7, exitCode: 137 });
+      docker.setContainerState("wanfw_exited", "exited", { exitCode: 2 });
+      docker.setContainerState("wanfw_sick", "running", { health: "unhealthy" });
+      const ctx: ReconcileRunContext = {
+        desiredState: {
+          framework: frameworkDoc(),
+          services: new Map(["crashy", "exited", "sick"].map((id) => [id, serviceDoc(id)])),
+          pluginConfigs: new Map(),
+          errors: [],
+        },
+      };
+      await buildObserveStage({ store, docker, statusDir }).run(ctx);
+      expect(await readStatus(statusDir, "crashy")).toMatchObject({ phase: "error", lastError: { message: expect.stringMatching(/restarting \(restarted 7 time\(s\), last exit code 137\)/) } });
+      expect(await readStatus(statusDir, "exited")).toMatchObject({ phase: "error", lastError: { message: "container exited with code 2" } });
+      expect(await readStatus(statusDir, "sick")).toMatchObject({ phase: "degraded", container: { health: "unhealthy" } });
+    });
+
+    it("never garbage-collects a service whose document merely failed to load, and still writes its status", async () => {
+      const store = await makeStore();
+      const statusDir = await makeStatusDir();
+      const docker = new FakeDockerClient();
+      await withContainer(docker, "broken");
+      const ctx: ReconcileRunContext = {
+        desiredState: { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] },
+        unloadableServiceIds: new Set(["broken"]),
+        gcUnsafe: true,
+      };
+      recordServiceError(ctx, { serviceId: "broken", stage: "load", message: "broken.json: spec invalid" });
+      await buildObserveStage({ store, docker, statusDir }).run(ctx);
+      expect(docker.containers.has("wanfw_broken")).toBe(true);
+      expect(await readStatus(statusDir, "broken")).toMatchObject({ phase: "error", lastError: { stage: "load" } });
+    });
+
+    it("skips all GC when desired state didn't fully load (gcUnsafe), even for genuinely orphaned objects", async () => {
+      const store = await makeStore();
+      const statusDir = await makeStatusDir();
+      const docker = new FakeDockerClient();
+      await withContainer(docker, "orphan");
+      const ctx: ReconcileRunContext = {
+        desiredState: { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] },
+        gcUnsafe: true,
+      };
+      await buildObserveStage({ store, docker, statusDir }).run(ctx);
+      expect(docker.containers.has("wanfw_orphan")).toBe(true);
+    });
+
+    it("runs as a finally stage", () => {
+      expect(buildObserveStage({ store: undefined as never, docker: new FakeDockerClient(), statusDir: "" }).finally).toBe(true);
+    });
+
+    it("delete-with-volumes: a tombstone removes the deleted service's volumes created before it, and keeps any newer ones", async () => {
+      const store = await makeStore();
+      const statusDir = await makeStatusDir();
+      const desiredDir = await makeStatusDir();
+      const docker = new FakeDockerClient();
+      const now = Date.now();
+      const labels = { "wanfw.managed": "true", "wanfw.service": "kavita", "wanfw.removeVolumesOnDelete": "false" };
+      await docker.createVolume("wanfw_kavita_old", labels);
+      docker.volumes.get("wanfw_kavita_old")!.createdAt = new Date(now - 3600_000).toISOString(); // before the delete
+      await docker.createVolume("wanfw_kavita_new", labels);
+      docker.volumes.get("wanfw_kavita_new")!.createdAt = new Date(now).toISOString(); // after it (re-created service)
+      await mkdir(join(desiredDir, "tombstones"), { recursive: true });
+      await writeFile(
+        join(desiredDir, "tombstones", "kavita.json"),
+        JSON.stringify({ serviceId: "kavita", removeVolumes: true, at: new Date(now - 60_000).toISOString() }),
+      );
+
+      const ctx: ReconcileRunContext = {
+        desiredState: { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] },
+      };
+      await buildObserveStage({ store, docker, statusDir, desiredDir }).run(ctx);
+      expect(docker.volumes.has("wanfw_kavita_old")).toBe(false);
+      expect(docker.volumes.has("wanfw_kavita_new")).toBe(true);
+    });
   });
 });

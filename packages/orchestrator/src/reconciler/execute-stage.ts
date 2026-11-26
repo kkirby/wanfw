@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { StateStore } from "../state-store/store.js";
 import type { DesiredState } from "../desired-state/index.js";
 import type { ContainerSpec, MountSpec } from "../validate/index.js";
-import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
+import { recordServiceError, serviceFailed, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
 import type { GatedService } from "./gate-stage.js";
 import type { DockerClient } from "../execute/docker-client.js";
@@ -71,7 +71,15 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
         });
       };
 
+      const validation = ctx.validation as Record<string, unknown> | undefined;
       for (const [serviceId, rawSpec] of Object.entries(planGraph.servicePlans)) {
+        // Fail closed: deploy only what VALIDATE classified. A service that
+        // failed any earlier stage this run has no classification and is
+        // skipped (its existing container, if any, is left as it was).
+        if (serviceFailed(ctx, serviceId) || (validation && !validation[serviceId])) {
+          journal(`skip:${serviceId}`, {}, { step: "skip", changed: false, detail: "failed an earlier stage this run" });
+          continue;
+        }
         const gate = gateSnapshot?.get(serviceId);
         if (gate && !gate.approved) {
           journal(`skip:${serviceId}`, {}, { step: "skip", changed: false, detail: "parked pending approval" });
@@ -107,9 +115,10 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
             journal(connectResult.step, { serviceId, networkName }, connectResult);
           }
         } catch (err) {
+          // This service only: record it and carry on with the rest.
           const message = (err as Error).message;
           journal(`error:${serviceId}`, { serviceId }, { error: message });
-          return { ok: false, error: { stage: "execute", plugin: serviceId, message } };
+          recordServiceError(ctx, { serviceId, stage: "execute", message });
         }
       }
 

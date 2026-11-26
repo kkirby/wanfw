@@ -532,3 +532,40 @@ describe("status socket handlers (live HTTP over a real Unix socket)", () => {
     expect(after.body).toEqual({ operatorInfo: info });
   });
 });
+
+describe("GET /status/runs", () => {
+  it("returns recent runs newest first, each with its journaled steps", async () => {
+    const heartbeat: HeartbeatState = { current: { phase: "live", ts: "x", version: "0.1.0" } };
+    const nudge: NudgeState = { nudgedAt: null, count: 0 };
+    const dbDir = await mkdtemp(join(tmpdir(), "wanfw-status-runs-"));
+    const store = new StateStore(join(dbDir, "state.sqlite3"));
+    store.appendJournal({ plan_id: "plan-2", step: "ensureContainer:wanfw_kavita", payload_json: "{}", result: JSON.stringify({ changed: true }), ts: "t2" });
+    const runs = [
+      { phase: "degraded", startedAt: "s2", completedAt: "c2", runCount: 2, triggers: ["nudge"], serviceErrors: [], stageDurationsMs: {}, executedPlanId: "plan-2" },
+      { phase: "live", startedAt: "s1", completedAt: "c1", runCount: 1, triggers: ["boot"], serviceErrors: [], stageDurationsMs: {} },
+    ] as const;
+    let askedFor = 0;
+    const router = buildStatusSocketRouter(heartbeat, nudge, {
+      store,
+      stagingDir: dbDir,
+      recentRuns: (limit) => ((askedFor = limit), runs.slice(0, limit) as never),
+    });
+    const dir = await mkdtemp(join(tmpdir(), "wanfw-status-runs-sock-"));
+    const socketPath = join(dir, "s.sock");
+    const server = listenOnUnixSocket(router, socketPath);
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      const res = await requestOverSocket(socketPath, "GET", "/status/runs?limit=5");
+      expect(askedFor).toBe(5);
+      const body = res.body as { runs: Array<{ runCount: number; steps: Array<{ step: string; result: unknown }> }> };
+      expect(body.runs.map((r) => r.runCount)).toEqual([2, 1]);
+      expect(body.runs[0]!.steps).toEqual([{ step: "ensureContainer:wanfw_kavita", ts: "t2", result: { changed: true } }]);
+      expect(body.runs[1]!.steps).toEqual([]);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+      await rm(dbDir, { recursive: true, force: true });
+    }
+  });
+});

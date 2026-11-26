@@ -2,7 +2,7 @@
 
 import { redirect } from "next/navigation";
 import { getComposedSchema } from "../../../lib/orch";
-import { deleteServiceDoc, readServiceDoc, writeServiceDoc } from "../../../lib/desired-write";
+import { deleteServiceDoc, writeServiceDoc, SERVICE_ID_RE } from "../../../lib/desired-write";
 import { validateDocument } from "../../../lib/schema-form/validate";
 import type { JsonSchemaLike } from "../../../lib/schema-form/types";
 
@@ -49,19 +49,8 @@ export async function saveServiceAction(
   return { ok: true };
 }
 
-export async function deleteServiceAction(id: string, removeVolumesOnDelete: boolean): Promise<void> {
-  if (removeVolumesOnDelete) {
-    const doc = await readServiceDoc(id);
-    if (doc) {
-      const expose = (doc.spec.expose as Record<string, unknown> | undefined) ?? {};
-      // Persist the choice one last time before deleting so EXECUTE's
-      // volume-labeling (T3.8/T3.9) sees it on this final reconcile pass
-      // -- the flag has to be on the object at delete time, not looked up
-      // afterward, since the service doc itself is about to disappear.
-      await writeServiceDoc(id, { ...doc.spec, expose: { ...expose, removeVolumesOnDelete: true } }, doc.metadata.displayName);
-      await new Promise((r) => setTimeout(r, 500)); // let one reconcile relabel the volume before the doc vanishes
-    }
-  }
-  await deleteServiceDoc(id);
+export async function deleteServiceAction(id: string, removeVolumes: boolean): Promise<void> {
+  if (!SERVICE_ID_RE.test(id)) throw new Error(`invalid service id '${id}'`);
+  await deleteServiceDoc(id, { removeVolumes });
   redirect("/services");
 }

@@ -18,6 +18,10 @@ export interface FrameworkStatus {
   runCount?: number;
   /** What triggered the most recent run (coalesced sources, e.g. "timer,nudge"). */
   lastTrigger?: string;
+  /** How many services failed the most recent run (the rest reconciled). */
+  serviceErrorCount?: number;
+  /** Per-stage wall-clock time of the most recent run. */
+  stageDurationsMs?: Record<string, number>;
 }
 
 export interface HeartbeatState {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "../state-store/store.js";
 import { buildLoadStage, buildResolveStage } from "./core-stages.js";
-import type { ReconcileRunContext } from "./types.js";
+import { serviceErrors, type ReconcileRunContext } from "./types.js";
 
 describe("core reconciler stages", () => {
   const dirs: string[] = [];
@@ -110,14 +110,28 @@ describe("core reconciler stages", () => {
     expect(warnings[0]).toContain("wanfw_desired/framework.json exists but is ignored");
   });
 
-  it("load stage fails with a structured error when a document is invalid", async () => {
+  it("an invalid SERVICE document fails only that service, and marks GC unsafe for the run", async () => {
     const desiredDir = await tempDir();
     await mkdir(join(desiredDir, "services"), { recursive: true });
     await writeFile(join(desiredDir, "services", "bad.json"), JSON.stringify({ kind: "Service" }));
     const stage = buildLoadStage({ desiredDir, bundlesDir: "", store: null as unknown as StateStore });
-    const result = await stage.run({});
+    const ctx: ReconcileRunContext = {};
+    const result = await stage.run(ctx);
+    expect(result.ok).toBe(true);
+    expect(serviceErrors(ctx).get("bad")?.stage).toBe("load");
+    expect(ctx.unloadableServiceIds).toEqual(new Set(["bad"]));
+    expect(ctx.gcUnsafe).toBe(true);
+  });
+
+  it("an unreadable services directory is fatal -- never treated as 'zero services' (which would GC every container)", async () => {
+    const desiredDir = await tempDir();
+    await writeFile(join(desiredDir, "services"), "not a directory");
+    const stage = buildLoadStage({ desiredDir, bundlesDir: "", store: null as unknown as StateStore });
+    const ctx: ReconcileRunContext = {};
+    const result = await stage.run(ctx);
     expect(result.ok).toBe(false);
     expect(result.error?.stage).toBe("load");
+    expect(ctx.gcUnsafe).toBe(true);
   });
 
   it("resolve stage passes through when there is no framework document yet", async () => {

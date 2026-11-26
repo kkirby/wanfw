@@ -15,6 +15,8 @@ export interface DockerNetworkInfo {
 export interface DockerVolumeInfo {
   name: string;
   labels: Record<string, string>;
+  /** When Docker created the volume (ISO 8601), if reported. */
+  createdAt?: string;
 }
 
 export interface DockerContainerInfo {
@@ -464,7 +466,11 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
 
     async listManagedVolumes() {
       const { Volumes } = await docker.listVolumes({ filters: JSON.stringify({ label: [`${MANAGED_LABEL}=true`] }) });
-      return (Volumes ?? []).map((v) => ({ name: v.Name, labels: v.Labels ?? {} }));
+      return (Volumes ?? []).map((v) => ({
+        name: v.Name,
+        labels: v.Labels ?? {},
+        ...((v as { CreatedAt?: string }).CreatedAt ? { createdAt: (v as { CreatedAt?: string }).CreatedAt } : {}),
+      }));
     },
 
     async removeNetwork(id) {

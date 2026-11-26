@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { canonicalJSONStringify, type JsonValue } from "@wanfw/core-schemas";
-import { buildPlanStage, type PluginInvoker } from "./plan-stage.js";
+import { buildPlanStage, type PlanGraph, type PluginInvoker } from "./plan-stage.js";
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
-import type { ReconcileRunContext } from "./types.js";
+import { serviceErrors, type ReconcileRunContext } from "./types.js";
 
 function serviceDoc(id: string, hostname: string, backendPort: number): LoadedDocument {
   return {
@@ -108,20 +108,55 @@ describe("PLAN stage", () => {
     expect(graph.routes.map((r) => r.serviceId)).toEqual(["alpha", "zeta"]);
   });
 
-  it("fails the stage with a structured, plugin-attributed error when a service's deploy plugin is untrusted", async () => {
+  it("a service whose deploy plugin fails is recorded as THAT service's error and left out of the plan -- the run goes on for everyone else", async () => {
     const desiredState: DesiredState = {
       framework: frameworkDoc(),
-      services: new Map([["jellyfin", serviceDoc("jellyfin", "jellyfin", 8096)]]),
+      services: new Map([
+        ["jellyfin", serviceDoc("jellyfin", "jellyfin", 8096)],
+        ["kavita", serviceDoc("kavita", "kavita", 5000)],
+      ]),
       pluginConfigs: new Map(),
       errors: [],
     };
-    const invoker = fakeInvoker({ "network-bridge:network.plan": {} }); // deploy-docker not registered
+    const base = fakeInvoker({ "network-bridge:network.plan": {}, "deploy-docker:deploy.plan": {}, "proxy-caddy:proxy.render": {} });
+    const invoker: PluginInvoker = async (pluginId, task, input) =>
+      task === "deploy.plan" && (input as { context: { serviceId: string } }).context.serviceId === "jellyfin"
+        ? { ok: false, error: { code: "invoke_error", message: "plugin crashed" } }
+        : base(pluginId, task, input);
     const stage = buildPlanStage({ invokePlugin: invoker });
-    const result = await stage.run({ desiredState });
+    const ctx: ReconcileRunContext = { desiredState };
+    const result = await stage.run(ctx);
 
-    expect(result.ok).toBe(false);
-    expect(result.error?.stage).toBe("plan");
-    expect(result.error?.plugin).toBe("deploy-docker");
+    expect(result.ok).toBe(true);
+    expect(Object.keys((ctx.planGraph as PlanGraph).servicePlans)).toEqual(["kavita"]);
+    expect([...serviceErrors(ctx).values()]).toEqual([
+      { serviceId: "jellyfin", stage: "plan", plugin: "deploy-docker", message: "plugin crashed" },
+    ]);
+    // its route stays (an existing container keeps serving under the last good config)
+    expect((ctx.planGraph as PlanGraph).routes.map((r) => r.serviceId)).toEqual(["jellyfin", "kavita"]);
+  });
+
+  it("an invalid or duplicate hostname fails only that service, and never reaches the proxy config", async () => {
+    const desiredState: DesiredState = {
+      framework: frameworkDoc(),
+      services: new Map([
+        ["aaa", serviceDoc("aaa", "bad host!", 80)],
+        ["bbb", serviceDoc("bbb", "shared.example.tld", 80)],
+        ["ccc", serviceDoc("ccc", "SHARED.example.tld", 80)],
+      ]),
+      pluginConfigs: new Map(),
+      errors: [],
+    };
+    const invoker = fakeInvoker({ "network-bridge:network.plan": {}, "deploy-docker:deploy.plan": {}, "proxy-caddy:proxy.render": {} });
+    const ctx: ReconcileRunContext = { desiredState };
+    expect((await buildPlanStage({ invokePlugin: invoker }).run(ctx)).ok).toBe(true);
+
+    const graph = ctx.planGraph as PlanGraph;
+    expect(graph.routes.map((r) => r.hostname)).toEqual(["shared.example.tld"]);
+    expect(Object.keys(graph.servicePlans)).toEqual(["bbb"]);
+    const errors = serviceErrors(ctx);
+    expect(errors.get("aaa")?.message).toMatch(/not a valid DNS name/);
+    expect(errors.get("ccc")?.message).toMatch(/already used by service 'bbb'/);
   });
 
   it("fails the stage when the bound network-provider's plan task fails", async () => {
