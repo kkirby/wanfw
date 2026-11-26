@@ -283,7 +283,7 @@ export class StateStore {
     return this.db.prepare("SELECT * FROM journal WHERE plan_id = ? ORDER BY id").all(planId) as JournalRow[];
   }
 
-  // -- framework doc (T5.3, docs/t5.3-decisions.md) ------------------------
+  // -- framework doc (T5.3, docs/internal/t5.3-decisions.md) ------------------------
   /** The framework document's raw (already-validated) envelope, or undefined pre-init. Lives here, not `wanfw_desired`, since the admin socket -- not tier1 -- is the only legitimate author (§12.5's own tier1/orchestrator trust split). */
   getFrameworkDoc(): unknown | undefined {
     const raw = this.getMeta("framework_doc");

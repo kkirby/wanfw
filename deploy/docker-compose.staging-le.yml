@@ -1,0 +1,9 @@
+# Let's Encrypt STAGING overlay: issue certificates from LE's staging CA
+# (real protocol, real DNS, generous rate limits, a root no browser trusts)
+# to rehearse a real domain before going to production. See
+# docs/staging-le-runbook.md. Bring up with:
+#   docker compose -f docker-compose.yml -f docker-compose.staging-le.yml up -d --build
+services:
+  pluginhost:
+    environment:
+      WANFW_ACME_DIRECTORY_URL: https://acme-staging-v02.api.letsencrypt.org/directory

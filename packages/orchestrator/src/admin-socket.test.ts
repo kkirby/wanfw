@@ -41,7 +41,7 @@ const validFramework = {
   },
 };
 
-describe("admin socket: /framework (T5.3, docs/t5.3-decisions.md)", () => {
+describe("admin socket: /framework (T5.3, docs/internal/t5.3-decisions.md)", () => {
   const dirs: string[] = [];
   const servers: Server[] = [];
   const stores: StateStore[] = [];

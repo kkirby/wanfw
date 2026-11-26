@@ -155,7 +155,7 @@ export interface DockerClient {
   listManagedVolumes(): Promise<DockerVolumeInfo[]>;
 
   /**
-   * Read-only observability for the status socket (docs/t6-decisions.md
+   * Read-only observability for the status socket (docs/internal/t6-decisions.md
    * decision 3). Both take a container *id* -- callers resolve names via
    * `findManagedContainerByName` first, so unmanaged bystanders stay
    * structurally invisible (no code path hands an arbitrary name to

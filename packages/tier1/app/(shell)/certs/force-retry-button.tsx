@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Button, Text } from "@mantine/core";
 
 /**
- * The certs page's "Retry now" action (docs/t6-decisions.md decision 1):
+ * The certs page's "Retry now" action (docs/internal/t6-decisions.md decision 1):
  * calls the tier1 force-retry proxy route, which forwards the status
  * socket's nudge-class POST. Shown only for a cert with recorded failures
  * -- force-retry can't renew a healthy cert early, so a button there would

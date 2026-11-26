@@ -151,7 +151,9 @@ async function withAdminRequest(
 /** Builds the commander program. Exported separately from execution so tests can drive it without process.exit. */
 export function buildProgram(deps: CliDeps): Command {
   const program = new Command();
-  program.name("wanfwctl-inner").description("wanfw control CLI (inner, speaks to admin.sock)");
+  program
+    .name("wanfwctl")
+    .description("wanfw control CLI. Start with `wanfwctl status`; `wanfwctl doctor` when something is wrong.\nOn the host, `wanfwctl upgrade` also rebuilds and restarts wanfw from this checkout.");
   program.exitOverride(); // let callers catch instead of the default process.exit
 
   program
@@ -164,7 +166,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const key = program.command("key").description("Signing key operations (ADR-5)");
+  const key = program.command("key").description("The audit-log signing key: show, rotate, import");
 
   key
     .command("show")
@@ -199,7 +201,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const audit = program.command("audit").description("Audit log operations (§12.3)");
+  const audit = program.command("audit").description("The tamper-evident audit log");
 
   audit
     .command("tail")
@@ -226,7 +228,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const plugin = program.command("plugin").description("Plugin trust flow (ADR-5)");
+  const plugin = program.command("plugin").description("Plugins: list, inspect, trust, untrust, invoke");
 
   plugin
     .command("list")
@@ -312,7 +314,7 @@ export function buildProgram(deps: CliDeps): Command {
 
   plugin
     .command("invoke <id> <task> [inputJson]")
-    .description("Manually invoke a trusted plugin's task (debugging aid; the reconciler does this automatically from T3.x)")
+    .description("Run a trusted plugin's task by hand (debugging; the reconciler normally does this)")
     .option("--wall-ms <n>", "wall-clock timeout in milliseconds (default: the orchestrator's per-task limit, e.g. 15 min for cert.ensure)", (v) => parseInt(v, 10))
     .action(async (id: string, task: string, inputJson: string | undefined, opts: { wallMs?: number }) => {
       let input: unknown = {};
@@ -438,7 +440,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const plan = program.command("plan").description("Powerful-plan approvals (ADR-4, ADR-6)");
+  const plan = program.command("plan").description("Approvals in detail: list, show, approve by hash, revoke (see also `wanfwctl approve`)");
 
   plan
     .command("list")
@@ -498,7 +500,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const secret = program.command("secret").description("Secrets store (§12.4) -- values only ever via stdin, never argv");
+  const secret = program.command("secret").description("Secrets (e.g. DNS credentials); values only via stdin, never as arguments");
 
   secret
     .command("list")
@@ -541,7 +543,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const cert = program.command("cert").description("Certificate store (§6.6, §9, T4.5) -- generations, rollback");
+  const cert = program.command("cert").description("Certificates: list, renew, rollback");
 
   cert
     .command("list")
@@ -573,7 +575,7 @@ export function buildProgram(deps: CliDeps): Command {
 
   const framework = program
     .command("framework")
-    .description("Framework document (T5.3) -- lives in wanfw_state, authored only here, never in wanfw_desired");
+    .description("The framework document (domain, roles, network); `wanfwctl init` writes it");
 
   framework
     .command("show")
@@ -602,7 +604,7 @@ export function buildProgram(deps: CliDeps): Command {
       });
     });
 
-  const config = program.command("config").description("Framework-wide config knobs (T6.2)");
+  const config = program.command("config").description("Framework-wide settings");
 
   config
     .command("set <key> <value>")
@@ -641,7 +643,7 @@ export function buildProgram(deps: CliDeps): Command {
 
   program
     .command("init")
-    .description("Interactive first-run setup wizard (T5.3): domain, DNS credentials, network provider, framework doc, tier1 setup token")
+    .description("Setup wizard: domain, cert mode, DNS credentials (checked live), networking; prints the next steps and a web UI setup token")
     .action(async () => {
       process.exitCode = await runInit({
         adminSocketPath: deps.adminSocketPath,
@@ -730,7 +732,7 @@ export function buildProgram(deps: CliDeps): Command {
 
   program
     .command("doctor")
-    .description("Diagnose the running deployment (T5.4): Docker socket, proxy container, network provider, WAN IP vs DNS, DNS provider credentials")
+    .description("Check everything (pluginhost, reconcile, services, certs, proxy, network, DNS, DNS credentials), with the fix for each failure")
     .action(async () => {
       await withAdminRequest(deps, "GET", "/doctor", undefined, (body) => {
         const checks = (body as { checks: Array<{ name: string; status: string; message: string }> }).checks;

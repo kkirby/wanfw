@@ -93,7 +93,7 @@ grant, no manifest entry -- via the SDK:
 await host.statusReport({ type: "cert-issuer", phase: "working", currentStep: "dns-propagation" });
 ```
 
-Rules, enforced server-side (see `docs/t6-decisions.md` decision 2):
+Rules, enforced server-side (see `docs/internal/t6-decisions.md` decision 2):
 
 - The report's `type` must be one your own trusted manifest declares -- a
   `deploy` plugin cannot report as a `cert-issuer`.

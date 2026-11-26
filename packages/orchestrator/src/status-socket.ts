@@ -21,7 +21,7 @@ import type { ReconcileOutcome } from "./reconciler/types.js";
  * Status socket (§2.2): read-only, pure validation, and two nudge-class
  * triggers (`POST /nudge` and `POST /certs/:name/force-retry` -- the latter
  * clears cert-renewal retry bookkeeping and triggers a reconcile, and
- * performs no other mutation; see docs/t6-decisions.md for why that stays
+ * performs no other mutation; see docs/internal/t6-decisions.md for why that stays
  * within invariant #4's spirit). No other route may mutate state. This
  * fixed route set is the enforcement surface for invariant #4 -- the
  * allowlist test in status-socket.test.ts must stay green forever; do not
@@ -267,7 +267,7 @@ export function buildStatusSocketRouter(
   });
 
   // Nudge-class trigger, the socket's second deliberate POST (see the file
-  // docblock and docs/t6-decisions.md): clears the named cert's renewal
+  // docblock and docs/internal/t6-decisions.md): clears the named cert's renewal
   // retry bookkeeping so the next reconcile attempts immediately, then
   // triggers that reconcile. Only known cert names (or the wildcard name,
   // which covers "issuance has always failed and no cert dir exists yet")
@@ -286,7 +286,7 @@ export function buildStatusSocketRouter(
   });
 
   // Read-only mirror of the admin socket's framework doc (T5.3,
-  // docs/t5.3-decisions.md) -- tier1's setup page and dashboard need to
+  // docs/internal/t5.3-decisions.md) -- tier1's setup page and dashboard need to
   // read it (operator instructions, domain, roles), but tier1 has no path
   // to admin.sock and must never be able to author it.
   router.register("GET", "/framework", async () => {
@@ -344,7 +344,7 @@ export function buildStatusSocketRouter(
     return { status: 200, body: { checks } };
   });
 
-  // Read-only container observability (docs/t6-decisions.md decision 3):
+  // Read-only container observability (docs/internal/t6-decisions.md decision 3):
   // names resolve through findManagedContainerByName's wanfw.managed=true
   // label filter, so unmanaged bystanders are structurally invisible -- an
   // arbitrary name 404s and no code path hands it to the Docker API.

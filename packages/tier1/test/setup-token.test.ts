@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-describe("setup-token (T5.3, docs/t5.3-decisions.md Decision 2)", () => {
+describe("setup-token (T5.3, docs/internal/t5.3-decisions.md Decision 2)", () => {
   let dir: string;
 
   beforeEach(() => {

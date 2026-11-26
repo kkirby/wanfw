@@ -1,102 +1,129 @@
 # wanfw operator guide
 
-wanfw is a composable framework for exposing self-hosted Docker services to the WAN behind automatic TLS, without giving up control of what's actually running. This guide walks a fresh Linux host with Docker through install, first-run setup, adding a service, and day-to-day operation.
+This takes a Linux host with Docker from nothing to `https://jellyfin.example.com`, then covers day-to-day operation. Sections 1–4 are the path to a working setup; the rest is reference.
 
-If you just want the fastest path to a working system, read sections 1-4 and stop. The rest is reference material for when you need it.
+## 1. What you need
 
-## 1. Prerequisites
-
-- A Linux host with Docker and Docker Compose (v2, the `docker compose` subcommand) installed.
-- A domain you control, with the ability to add DNS records (wanfw currently ships one DNS provider plugin: Namecheap).
-- Namecheap API credentials (API user, username, API key) with the domain's zone enabled for API access. Prefer a scoped/source-IP-restricted token if Namecheap's dashboard offers one for your account tier -- see `docs/threat-model.md` R3.
-- Port 443 (and 80, for ACME's HTTP-01 fallback and redirect) forwarded to this host from your router, unless you're using macvlan mode (§5).
+- **A Linux host with Docker Engine and Compose v2** (`docker compose version` works). Plan for about 2 GB RAM and 5 GB disk to build the images. At rest the stack itself uses roughly 150 MB of RAM.
+- **A domain on Namecheap.** wanfw manages DNS-01 challenge records through the Namecheap API. That's the only DNS provider for now.
+- **Namecheap API access**, enabled under Profile → Tools → API Access, with **this host's public IP on the API allowlist**. The setup wizard checks this, but it's the most common first stumble.
+- **A router you can configure** to forward ports 443 and 80 to this host (bridge mode) or to the proxy's own LAN address (macvlan mode, §5).
 
 ## 2. Install
 
 ```sh
 git clone <this repo> wanfw && cd wanfw
-docker compose -f deploy/docker-compose.yml up -d --build
+./deploy/install.sh
 ```
 
-This builds and starts three containers: `wanfw-tier1` (the web UI, LAN port 8443), `wanfw-orchestrator` (the only container holding `/var/run/docker.sock`, `network_mode: none` otherwise), and `wanfw-pluginhost` (runs plugin code, no Docker access of any kind). See `docs/threat-model.md` for why the trust boundaries are drawn this way.
+The installer:
 
-Confirm all three are up:
+1. Checks Docker, daemon access, Compose v2, RAM and disk, and tells you the fix for anything missing.
+2. Records this host's LAN IP in `deploy/.env`, so wanfw can print exact router instructions.
+3. Builds and starts three containers:
+   - `wanfw-tier1`: the web UI, port 8443.
+   - `wanfw-orchestrator`: the only one with the Docker socket.
+   - `wanfw-pluginhost`: runs plugins.
+4. Links `wanfwctl` into `/usr/local/bin`, using sudo if needed. Pass `--no-link` to skip; `./deploy/wanfwctl` always works.
+5. Runs the setup wizard if wanfw isn't set up yet.
 
-```sh
-docker compose -f deploy/docker-compose.yml ps
-```
+It's safe to re-run. On a configured system it rebuilds, restarts and shows status.
 
-Each container reports a Docker healthcheck once ready (tier1 and pluginhost within ~10s, orchestrator once its admin socket is listening) -- `docker compose ps` shows `healthy` once settled.
+`wanfwctl` on the host is a small wrapper around `docker exec` into the orchestrator. Anyone who can run it already has Docker access, which is the intended bar.
 
-## 3. Run the setup wizard
+## 3. The setup wizard
 
-`wanfwctl` runs *inside* the orchestrator container -- there's no separate CLI binary to install. Every invocation is `docker exec -i wanfw-orchestrator wanfwctl-inner ...`; alias it if you'll be typing it often:
+`install.sh` starts it for you; run it again any time with `wanfwctl init`. It asks for:
 
-```sh
-alias wanfwctl='docker exec -i wanfw-orchestrator wanfwctl-inner'
-```
+1. **Domain and ACME email.** For example `example.com`. Services get hostnames under it (`jellyfin.example.com`).
+2. **Certificate mode** (§6). Per-service is the default; wildcard is one `*.example.com` certificate.
+3. **Namecheap credentials.**
+   - **API user:** the account with API access.
+   - **Username:** almost always the same as the API user.
+   - **API key.**
 
-Run the wizard:
+   On a terminal, what you type isn't echoed. Right after storing the credentials, the wizard calls Namecheap read-only to prove they work, that this host's IP is allowlisted, and that the domain is in the account. If that fails you see the real reason and can re-enter the credentials, continue anyway, or quit before anything else is written.
+4. **Networking**: bridge or macvlan (§5). The wizard shows the interface, gateway and LAN subnet it detected on this host and uses them as defaults. Choosing macvlan test-creates a real macvlan network on that interface before going further.
 
-```sh
-wanfwctl init
-```
+A review step lists everything. Press Enter to apply, `1`/`2`/`3` to redo a section, or `q` to quit. Re-running `init` later prefills your current answers. Stored credentials can't be shown again, so for those, Enter keeps the current value.
 
-It will ask for, in order:
-
-1. **Domain** (e.g. `example.tld`) and **ACME account email**.
-2. **Namecheap DNS credentials** -- stored via the secrets store, never logged, never written to the desired-state files tier1 can read:
-   - **API user**: the Namecheap account enabled for API access (Namecheap: Profile > Tools > API Access).
-   - **Username**: the account that owns/manages the domain -- almost always the same value as API user (only differs for reseller/sub-account setups; if unsure, enter it again).
-   - **API key**.
-3. **Network provider**: bridge (default -- publishes 443/80 directly on the host) or macvlan (a dedicated LAN IP for the proxy; see §5 before choosing this). Choosing macvlan live-probes the interface against the real Docker daemon before anything is written.
-
-Then a **review step** lists all three sections and asks you to confirm, or enter `1`/`2`/`3` to jump back and re-answer just that section (`q` aborts). If the macvlan probe fails, you land back at the review automatically -- fix the network section and confirm again rather than restarting the wizard from scratch.
-
-Once confirmed, it batch-trusts the production plugin builtins, writes the framework document, and waits (up to 30s) for the first reconcile to bring the proxy up.
-
-**Re-running `wanfwctl init` against an existing setup** prefills every prompt with its current value -- press Enter to keep it. DNS credentials can't be redisplayed (they're never readable back once stored), so instead each one that's already set becomes optional: Enter leaves it untouched, or type a new value to replace it. Fields that were never set are still required.
-
-When it finishes, it prints:
+When the wizard finishes, it waits for the first reconcile and prints the next steps with real values:
 
 ```
 --- Next steps ---
-1. Point DNS: *.example.tld A <your WAN IP>
-2. Forward WAN:443 (and :80) to this host's LAN IP.
-3. Open http://<this-host-LAN-IP>:8443/setup and enter setup token: <token>
+1. Point DNS: *.example.com A 203.0.113.7
+2. Forward on your router: WAN:443 -> 192.168.1.10:443, WAN:80 -> 192.168.1.10:80
+3. Open http://192.168.1.10:8443/setup and enter setup token: 3f9c...
    (valid for 24h; re-run `wanfwctl init` to issue a new one)
 ```
 
-Do exactly that, in order: DNS record, port-forward, then open `/setup` in a browser on the same LAN to set your tier1 admin password. These same instructions are also mirrored, read-only, on tier1's own "Setup instructions" page once you're logged in -- you don't need to keep the terminal scrollback around.
+If the wildcard DNS record already points at your WAN IP, step 1 says so instead. Do all three, then set the web UI's admin password at `/setup`. The same instructions stay available in the UI under **Setup instructions**.
 
-## 4. Add a service
+## 4. Your first service: Jellyfin
 
-Everything from here on happens in the tier1 web UI (`http://<host-LAN-IP>:8443`), not the CLI -- that split is deliberate (`docs/threat-model.md` G6/ADR-6): tier1 can *propose* changes, it can never *execute* anything powerful on its own.
+In the web UI (`http://<host>:8443`), go to **Services → Add service → Jellyfin**. The template fills in:
 
-1. Log in, go to **Services**, and add one. Give it an image, a hostname (the subdomain it'll be reachable at), and a backend port.
-2. If the service needs nothing beyond an image and a port (a "baseline" deployment -- no bind mounts, no devices, no host networking, no privileged flag), it goes live within about a minute with zero further action. This is the §1.3 "second service in under a minute" bar.
-3. If it needs something powerful -- a bind mount (e.g. a media library path), a device (e.g. `/dev/dri/renderD128` for hardware transcoding), host networking -- tier1 shows you the exact `wanfwctl plan approve --service <id>` command to run. It never has a button that does this itself; you paste that command into a real shell on the host.
-4. Run the printed command:
+- image `jellyfin/jellyfin:latest`, container port `8096`, hostname `jellyfin.example.com`;
+- named volumes for `/config` and `/cache`. These are wanfw-managed, and kept unless you delete the service with its volumes;
+- a read-only bind mount of `/srv/media` at `/media`. **Change `/srv/media` to wherever your media actually is on the host.**
+
+For hardware transcoding, add `/dev/dri` under **Devices**. Then **Add service**.
+
+A service that only needs an image, a port and named volumes goes live in about a minute with no further steps. Jellyfin asks for a bind mount, which is host access, so it waits for your approval. The service page shows a banner with what it's asking for and the command to run on the host:
 
 ```sh
-wanfwctl plan approve --service jellyfin
+wanfwctl approve jellyfin
 ```
 
-If the plan touches something the framework classifies catastrophic (a Docker socket bind, `privileged`, `/dev/mem`, a raw disk device, host networking + `NET_ADMIN`) you'll see an unmissable banner ("**This grant is equivalent to root on the host**") before the approval takes effect. It's still approvable -- ADR-4's philosophy is that nothing is inexpressible -- just never silently so.
+```
+Service:      jellyfin
+It asks for:  image: jellyfin/jellyfin:latest; bind mount /srv/media read-only at /media
 
-## 5. Network providers: bridge vs. macvlan
+Approve exactly this for jellyfin? [y/N] y
+Approved. jellyfin will start within a few seconds -- watch it with `wanfwctl status`.
+```
 
-**Bridge** (default) publishes 443/80 directly on the host's own IP via standard Docker port publishing. Simplest option; works everywhere Docker itself works, including most VPS/cloud hosts where MAC-filtering would break macvlan.
+The approval covers exactly what was shown. Change the image, a mount or a device later and it asks again. Change an environment variable and it doesn't. Approvals are CLI-only on purpose: the web UI can't approve anything.
 
-**Macvlan** gives the proxy container its own dedicated IP directly on your LAN, bypassing the host's own network stack. Choose this if you want the proxy to have a stable LAN-routable address distinct from the host, or you're already running other macvlan-networked containers on the same interface. You'll need:
+Then watch it come up:
 
-- The **host's LAN interface name** (run `ip route` on the host; the interface after `dev` on the default route line).
-- A **reserved CIDR slice** outside your router's DHCP pool and not otherwise in use (e.g. `192.168.1.240/29` gives you 6 usable addresses) -- check your router's DHCP range first.
-- Your **LAN gateway IP** (also visible in `ip route`).
+```sh
+wanfwctl services
+```
 
-If your LAN isn't a `/24` (e.g. `10.0.0.0/16`), add `"subnet": "10.0.0.0/16"` under `network.macvlan` in the framework document (`wanfwctl framework show`, edit, `wanfwctl framework set`); without it wanfw assumes the `/24` containing your gateway.
+```
+SERVICE   PHASE  HOSTNAME              CONTAINER  CERT          PROBLEM
+jellyfin  live   jellyfin.example.com  running    svc-jellyfin
+```
 
-**Finding the proxy's address.** `wanfwctl status` prints it, together with the exact router forward lines:
+At first the PHASE column reads `degraded` with "no trusted certificate yet". That's expected: the certificate is issued in the background, usually within a few minutes. Until then the proxy serves a certificate from its own internal CA, so browsers warn. If it's still missing after 10 minutes, see [troubleshooting](troubleshooting.md#a-service-has-no-trusted-certificate).
+
+**What the phases mean**
+
+| Phase | Meaning |
+|---|---|
+| `live` | Container running (and healthy, if it has a healthcheck), served with a trusted certificate |
+| `degraded` | Running, but something's off: no trusted certificate yet, or the container's healthcheck is failing |
+| `pending-approval` | Waiting for `wanfwctl approve` |
+| `error` | Not running, with the reason: the container exited or is restarting, the image can't be pulled, a bind path doesn't exist, the configuration is invalid... |
+
+One broken service never holds up the others. Each service is reconciled on its own, and a failing one keeps its previous container and route.
+
+## 5. Networking: bridge or macvlan
+
+**Bridge** (the default) publishes ports 443 and 80 on the host itself. Forward your router's WAN 443/80 to the host's LAN IP. It works everywhere Docker does.
+
+**Macvlan** gives the proxy its own address on your LAN, as if it were a separate machine. Use it when the host's ports 443/80 are taken, or you want the proxy on its own IP. You need:
+
+- **the host's LAN interface.** The wizard detects it; it's `dev` on the default-route line of `ip route`. On a VLAN, use the sub-interface (e.g. `eth0.50`).
+- **a reserved address range** outside your router's DHCP pool. For example, `192.168.1.240/29` gives six usable addresses. The proxy uses one.
+- **the LAN gateway.** This is detected too.
+
+The wizard also records your LAN's real size (e.g. `10.0.0.0/20`), so non-/24 networks work.
+
+### Finding the proxy's address
+
+`wanfwctl status` prints it with the exact forward lines:
 
 ```
 Proxy exposure: network-macvlan (macvlan on eth0)
@@ -107,127 +134,181 @@ Proxy exposure: network-macvlan (macvlan on eth0)
     WAN:80 -> 192.168.1.240:80
 ```
 
-The same information is in tier1 and in `wanfwctl doctor`'s `exposure` check. The address is **pinned**: wanfw creates the proxy at exactly that IP and MAC every time, so recreating the proxy (adding a service, upgrading, restarting) never moves it out from under your port-forward. If you upgraded from a version that didn't pin, wanfw keeps whatever address the running proxy already had. To choose the address yourself, set `"proxyIp": "192.168.1.245"` under `network.macvlan`.
-
-Known constraint: two macvlan networks cannot share the same parent interface, subnet, *and* gateway. If you already run other macvlan infrastructure on this LAN (Docker returns `Address already in use` for the gateway), either reuse that interface through a VLAN sub-interface, or use bridge mode. `wanfwctl doctor` (§7) surfaces the real Docker daemon error here, not a silent failure.
-
-**Hairpin caveat**: in macvlan mode, the Docker host itself cannot reach the macvlan proxy's IP directly (a Linux macvlan limitation, not a wanfw bug) -- other LAN devices can, so test from your phone or laptop. To reach it from the host anyway, add a shim interface (`wanfwctl doctor`'s `macvlan-hairpin-note` prints the exact commands for your interface).
-
-## 6. Removing a service
-
-Delete the service document in tier1. The orchestrator's next reconcile garbage-collects every labeled Docker object (container, per-service network, non-retained volumes) it created for that service -- nothing lingers, and nothing outside wanfw's own labels is ever touched (ADR-9).
-
-## 7. `wanfwctl doctor`
-
-Run this any time something seems off, and definitely right after `init`:
+The Overview page and `wanfwctl doctor` show the same thing. The address and MAC are **pinned**: wanfw always recreates the proxy at exactly that IP and MAC, so adding services, upgrading or restarting never breaks your port-forward. To choose the address yourself, set `network.macvlan.proxyIp` in the framework document:
 
 ```sh
-wanfwctl doctor
+wanfwctl framework show > fw.json
+# edit: "network": { "macvlan": { ..., "proxyIp": "192.168.1.245" } }
+wanfwctl framework set < fw.json
 ```
 
-It checks, independently: the Docker socket is reachable, a framework document exists, the proxy container is up, (macvlan only) a real throwaway macvlan network can actually be created on your configured parent interface, your DNS `A` record for the domain matches your detected WAN IP, and which DNS provider is bound. Each line is `[pass]`, `[FAIL]`, `[warn]`, `[info]`, or `[skip]`; the command exits non-zero (`validationFailure`, code 4) if anything hard-failed.
+**The host can't reach a macvlan address.** That's a Linux macvlan limitation, not a wanfw bug. Test from your phone or laptop. `wanfwctl doctor` prints the commands for a shim interface if you need host access.
 
-## 8. Secrets
+**Inside your LAN**, `https://jellyfin.example.com` resolves to your WAN IP. Whether that works from inside depends on your router supporting NAT hairpinning (most do). If it doesn't, add a local DNS override (Pi-hole, your router's DNS) pointing `*.example.com` at the host (bridge) or the proxy address (macvlan).
+
+## 6. Certificates
+
+Certificates come from Let's Encrypt over DNS-01. The cert plugin briefly adds a TXT record at Namecheap and removes it afterwards. wanfw only ever changes that one record, and refuses to write if anything else in your zone would change. Issuance runs in the background: one certificate at a time, at least two minutes apart. Renewal starts 30 days before expiry.
+
+**Per-service** (the default): each service gets its own certificate (`svc-jellyfin`).
+
+| Pros | Cons |
+|---|---|
+| A problem with one certificate affects only that service | Every hostname is published in public Certificate Transparency logs |
+| Keys aren't shared between services | Let's Encrypt rate-limits new certificates (50 per week per domain), so more than ~40 services is a lot |
+
+**Wildcard**: one `*.example.com` certificate covers every `name.example.com`. Adding a service needs no new certificate, and hostnames stay out of the CT logs. The trade-off is that one key is valid for every subdomain. The bare domain and deeper names (`a.b.example.com`) still get their own certificates, since a wildcard can't cover them.
+
+Switch at any time:
 
 ```sh
-wanfwctl secret list                          # names + last-rotated timestamps only, never values
-echo -n 'the-value' | wanfwctl secret set dns-namecheap/api-key
-wanfwctl secret unset dns-namecheap/api-key
+wanfwctl config set certs.mode wildcard     # or per-service
 ```
 
-Values are **only ever** accepted via stdin, never as a CLI argument -- passing one on argv is a usage error, specifically because argv is visible in shell history and `ps` output. This is enforced, not just documented.
-
-## 9. Approvals workflow reference
+Switching never leaves a service without a certificate. The old certificates keep serving until their replacements are issued. A certificate nothing uses any more stops being renewed and is deleted after 7 days.
 
 ```sh
-wanfwctl plan list --pending                   # everything awaiting approval
-wanfwctl plan show <serviceId>                 # the exact human-rendered projection, plus any banners
-wanfwctl plan approve --service <id>           # approve by service id
-wanfwctl plan approve --hash <projectionHash>  # or by exact projection hash
-wanfwctl plan revoke <projectionHash>          # parks the plan again on the next reconcile
-wanfwctl config set strictApprovals all        # route *every* plan through approval, not just powerful ones
-wanfwctl config set strictApprovals powerful   # back to the default
+wanfwctl cert list            # stored certificates: names, expiry, renewal status (ok / FAILING with the error / unused)
+wanfwctl cert renew <name>    # retry now after fixing a failure (never re-issues a healthy cert early)
+wanfwctl cert rollback <name> # go back to the previous generation
 ```
 
-An approval is bound to the exact content of a plan (its projection hash), not just a service name: an env-var-only edit keeps the same hash and stays approved; an image bump, a new bind mount, or any other powerful-field change gets a new hash and re-asks.
+If three different certificates are failing at the same time, issuance pauses and the framework reports why. That's usually a DNS-provider problem; one broken API key shouldn't turn into dozens of failed ACME orders. Fix the cause, then `wanfwctl cert renew <name>`.
 
-## 10. Certificates
+## 7. Approvals
+
+Anything that touches the host waits for approval:
+
+- bind mounts and devices;
+- host networking and extra Linux capabilities;
+- published container ports, and privileged mode.
+
+The web UI marks those fields "needs approval" and shows the command to run. Look out for anything that's equivalent to root on the host:
+
+- the Docker socket;
+- `privileged`;
+- `/dev/mem`, or a raw disk device;
+- host networking plus `NET_ADMIN`.
+
+These get a banner first. They're still approvable, but never by accident.
 
 ```sh
-wanfwctl cert list                             # stored certs, generations, metadata
-wanfwctl cert rollback <name>                  # roll back to the previous generation
+wanfwctl approve                   # pick from everything that's waiting
+wanfwctl approve <service>         # that one
+wanfwctl approve <service> --yes   # scripted: no prompt (still prints what it approves)
+wanfwctl plan list --pending       # list without approving
+wanfwctl plan revoke <hash>        # take an approval back; the service stops at the next reconcile
+wanfwctl config set strictApprovals all       # require approval for every service, not just powerful ones
 ```
 
-Certificate issuance is centralized in the orchestrator/cert plugin (ADR-8) -- the proxy never runs ACME itself and never holds DNS credentials or the ACME account key, only the certs it needs to serve. A cert with fewer than 7 days left before expiry surfaces as a framework-wide "degraded" alarm, unmissable in the tier1 UI.
-
-## 11. Plugin trust
+## 8. Everyday commands
 
 ```sh
-wanfwctl plugin list                           # trusted plugins
-wanfwctl plugin list --pending                  # staged bundles awaiting trust
-wanfwctl plugin show <id>                       # manifest + granted capabilities
-wanfwctl plugin trust <id>@<sha256> --yes       # trust a staged third-party bundle
-wanfwctl plugin untrust <id> --yes              # revoke trust; future plans referencing it fail validation
+wanfwctl status                # framework health, last reconcile, proxy address, forward lines, problems
+wanfwctl services              # all services, one line each
+wanfwctl service show <id>     # one service: container, image, cert, last error
+wanfwctl logs <id>             # container logs (--tail N); `wanfwctl logs proxy` for the proxy
+wanfwctl reconcile             # reconcile now instead of waiting (it runs on every change and every 60s)
+wanfwctl doctor                # check everything
 ```
 
-Upload a third-party plugin bundle (a `.tar` of the plugin's files) via tier1's Plugins page; it's streamed to staging and hashed, never parsed beyond that hash until you explicitly trust it. Trusting shows you the full manifest and every capability it's requesting first -- see `docs/plugin-authoring.md` for what a manifest actually declares.
+Every listing command takes `--json`. The web UI shows the same information live: the Overview, then each service's Status, Activity and Logs tabs.
 
-## 12. Key management and audit
+`wanfwctl doctor` checks, each with a pass, warn or fail and the fix:
+- the Docker socket and the pluginhost connection;
+- built-in plugin consistency;
+- reconcile freshness and its last error;
+- per-service problems;
+- certificates;
+- the proxy container and exposure network (driver, pinned address);
+- macvlan feasibility, your WAN IP against the DNS record;
+- a live, read-only check of the DNS-provider credentials.
+
+It exits non-zero (code 4) if anything failed.
+
+## 9. Secrets
+
+DNS credentials live in the orchestrator's secrets store, never in files the web UI can read.
 
 ```sh
-wanfwctl key show                              # current signing public key (PEM)
-wanfwctl key rotate                             # generate a new key, re-sign all live records
-wanfwctl key import < new-key.pem               # replace key custody (PKCS8 PEM via stdin, never argv)
-wanfwctl audit tail                             # print the audit log
-wanfwctl audit tail --verify                    # recompute the hash chain and check checkpoint signatures
+wanfwctl secret list                                        # names and last-rotated times, never values
+printf %s 'new-key' | wanfwctl secret set dns-namecheap/api-key
 ```
 
-`audit tail --verify` exits with code 6 (`refused`) and a `TAMPER DETECTED` message on the first line where the chain doesn't verify -- run it after anything that makes you suspicious of the state store's integrity.
+Values are only accepted on stdin. Passing one as an argument is refused, because arguments show up in shell history and `ps`.
 
-## 13. Update story
-
-wanfw's images are built locally from this repository (there is no registry to `pull` from), so updating is a pull of the source plus a rebuild:
+## 10. Upgrading
 
 ```sh
-git pull
-docker compose -f deploy/docker-compose.yml up -d --build
+wanfwctl upgrade              # git pull --ff-only, rebuild, restart, show status
+wanfwctl upgrade --no-pull    # rebuild what's checked out
 ```
 
-Base images are pinned by digest in the Dockerfiles (T6.3), so a rebuild only changes what this repository changed.
+Services keep running. The proxy is only recreated if its own configuration changed, and it keeps its address. **Built-in plugins upgrade themselves**: on start, the orchestrator compares each built-in in its image with the trusted copy and re-trusts any that changed. Old grants are revoked, the new manifest's grants are applied, and it's all audited, with no manual step. This never applies to plugins you uploaded yourself, plugins you untrusted, or test-only plugins.
 
-**Built-in plugins upgrade themselves.** Trust pins the exact bytes a plugin was trusted with (a copy in the `wanfw_bundles` volume), so new plugin code in a rebuilt image would otherwise never run. On every start, the orchestrator compares each built-in bundle in its own image with the one currently trusted, and re-trusts any that changed: old grants revoked, new ones from the new manifest, logged and audited (`plugin.trust` with `auto: true` and the capability diff). There's no manual re-trust step. It never touches a plugin you never trusted or explicitly untrusted, a plugin you trusted from your own upload, or test-only plugins like `dns-mock`. `wanfwctl doctor` warns if the orchestrator and pluginhost images disagree about a built-in (one rebuilt without the other).
+## 11. Backup and restore
 
-## 14. Uninstalling wanfw
+Everything lives in Docker volumes (compose prefixes them with `wanfw_`):
 
-Per ADR-9, the orchestrator creates several Docker objects directly via the Docker API rather than declaring them in the compose file: the proxy container, the exposure network, and every per-service (`wanfw_svc_<id>`) network. `docker compose down` only ever sees what's in the compose file, so it structurally cannot remove these -- run alone, it always leaves networks (and containers, if the orchestrator itself is unhealthy) behind.
-
-Tear wanfw down completely in two steps:
-
-```sh
-wanfwctl uninstall                             # removes every wanfw.managed object compose can't see
-wanfwctl uninstall --remove-volumes --yes      # also destroys wanfw-managed data volumes (irreversible)
-docker compose -f deploy/docker-compose.yml down       # removes the compose-declared containers
-docker compose -f deploy/docker-compose.yml down -v    # ...and add -v to also wipe compose-declared volumes (state, certs, secrets)
-```
-
-`wanfwctl uninstall` always previews the plan (every container/network it will remove, and every volume too if `--remove-volumes` is passed) and asks for confirmation before touching anything; pass `--yes` to skip the prompt for scripted use. Volumes are opt-in only (`--remove-volumes`) since they hold real service data -- an operator who just wants to redeploy cleanly, not destroy data, should omit it.
-
-Because `wanfwctl` only ever runs via `docker exec` into the still-live orchestrator container, run `wanfwctl uninstall` *before* `docker compose down` -- once the orchestrator container itself is gone, there's nothing left to exec into. If the orchestrator is crash-looping and `docker exec` won't work, `docker compose down -v` alone will still remove the compose-managed containers and volumes; the leftover Docker-API-direct networks (and orphaned volumes, if any) then have to be cleaned up by hand with `docker network rm`/`docker volume rm` using the `wanfw.managed=true` label as a guide (`docker network ls --filter label=wanfw.managed=true`, `docker volume ls --filter label=wanfw.managed=true`).
-
-## 15. Exit codes
-
-| Code | Name | Meaning |
+| Volume | Holds | Back up? |
 |---|---|---|
-| 0 | ok | command completed successfully |
-| 1 | internalError | unexpected internal error |
-| 2 | usage | invalid invocation (bad flags/arguments) |
-| 3 | pendingApprovalExists | a matching pending approval already exists |
-| 4 | validationFailure | document or input failed validation |
-| 5 | notFound | the requested object does not exist |
-| 6 | refused | trust/hash mismatch, capability violation, or audit tamper detected |
-| 7 | daemonUnreachable | could not reach the orchestrator admin socket |
+| `wanfw_wanfw_state` | trust records, grants, approvals, the framework document, IP allocations, the audit signing key | **yes** |
+| `wanfw_wanfw_secrets` | DNS credentials, the ACME account key | **yes** (sensitive) |
+| `wanfw_wanfw_desired` | service definitions | **yes** |
+| `wanfw_wanfw_certs` | issued certificates | yes (saves re-issuing) |
+| `wanfw_wanfw_bundles` | trusted plugin bundles | yes |
+| `wanfw_wanfw_tier1state` | web UI admin account and sessions | yes |
+| `wanfw_wanfw_status`, `_proxycfg`, `_staging`, `_rpc_*` | regenerated on every reconcile | no |
+| `wanfw_<service>_<name>` | **your services' data** (e.g. Jellyfin's config) | **yes** |
 
-## 16. Further reading
+To back up with the stack stopped (consistent SQLite):
 
-- `docs/threat-model.md` -- what wanfw actually protects against, what it doesn't, and why.
-- `docs/plugin-authoring.md` -- writing a third-party plugin (network provider, DNS provider, cert issuer, deploy driver).
+```sh
+docker compose -f deploy/docker-compose.yml stop
+for v in state secrets desired certs bundles tier1state; do
+  docker run --rm -v wanfw_wanfw_$v:/v -v "$PWD/backup":/b busybox tar czf /b/$v.tgz -C /v .
+done
+docker compose -f deploy/docker-compose.yml start
+```
+
+To restore, extract each archive into a fresh volume of the same name before `install.sh`. For example: `docker run --rm -v wanfw_wanfw_state:/v -v "$PWD/backup":/b busybox tar xzf /b/state.tgz -C /v`. Back up service data volumes the same way, ideally with that service stopped.
+
+## 12. Removing things
+
+**A service:** delete it from its page in the web UI. Its container and network are removed at the next reconcile. Its named volumes are kept unless you tick "Also delete named volumes". wanfw only ever removes objects carrying its own labels.
+
+**wanfw itself:**
+
+```sh
+wanfwctl uninstall                          # the proxy, networks and service containers wanfw created
+wanfwctl uninstall --remove-volumes --yes   # ...and service data volumes (irreversible)
+docker compose -f deploy/docker-compose.yml down -v   # the three framework containers and their volumes
+sudo rm /usr/local/bin/wanfwctl
+```
+
+Run `wanfwctl uninstall` first. It works through the orchestrator, and `docker compose down` can't see what the orchestrator created. If the orchestrator is broken, clean up by label instead: `docker ps -a --filter label=wanfw.managed=true`, and the same for `network ls` and `volume ls`.
+
+## 13. Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | internal error |
+| 2 | usage: bad arguments, or a confirmation you didn't give (`--yes`) |
+| 3 | a matching pending approval already exists |
+| 4 | validation failed (including `doctor` with a failing check) |
+| 5 | not found |
+| 6 | refused: hash mismatch, capability violation, audit tampering detected |
+| 7 | can't reach the orchestrator |
+
+## 14. Other commands
+
+```sh
+wanfwctl plugin list | show <id>            # trusted plugins and their grants
+wanfwctl plugin trust <id>@<sha256> --yes   # trust an uploaded third-party bundle (upload in the UI's Plugins page)
+wanfwctl plugin untrust <id> --yes
+wanfwctl audit tail [--verify]              # the audit log; --verify checks the hash chain and signatures
+wanfwctl key show | rotate | import         # the audit-log signing key
+```
+
+See [plugin-authoring.md](plugin-authoring.md) for writing plugins and [threat-model.md](threat-model.md) for what all of this protects against.

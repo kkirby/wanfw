@@ -117,7 +117,7 @@ async function listJsonFiles(dir: string): Promise<string[]> {
  * Loads and validates every document currently in wanfw_desired. Never
  * writes to it (invariant #10). The framework document is no longer one of
  * them (T5.3): it lives in `wanfw_state`, authored only via the admin
- * socket's `POST /framework` (see `docs/t5.3-decisions.md`), and is passed
+ * socket's `POST /framework` (see `docs/internal/t5.3-decisions.md`), and is passed
  * in here already-loaded (or `undefined` pre-init) by the caller
  * (`buildLoadStage`, which reads it from `StateStore.getFrameworkDoc`) --
  * `loadDesiredState` only ever validates it, via the same `validateEnvelope`

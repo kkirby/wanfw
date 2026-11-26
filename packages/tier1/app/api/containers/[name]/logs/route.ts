@@ -5,7 +5,7 @@ import { SESSION_COOKIE_NAME } from "../../../../../lib/auth";
 import { isSessionValid } from "../../../../../lib/session-db";
 import { getContainerLogs } from "../../../../../lib/orch";
 
-/** Read-only logs proxy (docs/t6-decisions.md decision 3): the orchestrator only serves wanfw.managed=true containers, so this can't be used to read a bystander's logs. */
+/** Read-only logs proxy (docs/internal/t6-decisions.md decision 3): the orchestrator only serves wanfw.managed=true containers, so this can't be used to read a bystander's logs. */
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ name: string }> },

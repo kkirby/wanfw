@@ -1,4 +1,4 @@
-# wanfw framework stack. Matches design-spec.md Appendix A for mounts and
+# wanfw framework stack. Matches docs/internal/design-spec.md Appendix A for mounts and
 # isolation (normative); everything else here is implementation detail.
 name: wanfw
 

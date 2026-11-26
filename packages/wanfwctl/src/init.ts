@@ -11,7 +11,7 @@ export interface InitDeps {
   prompt: (question: string) => Promise<string>;
   /** Prompt for a secret (not echoed on a real terminal); defaults to `prompt`. */
   promptSecret?: (question: string) => Promise<string>;
-  /** Where to write the one-time setup token (docs/t5.3-decisions.md) -- defaults to the same path the orchestrator itself uses for wanfw_status, since `wanfwctl init` runs inside the orchestrator container. */
+  /** Where to write the one-time setup token (docs/internal/t5.3-decisions.md) -- defaults to the same path the orchestrator itself uses for wanfw_status, since `wanfwctl init` runs inside the orchestrator container. */
   statusDir?: string;
   /** Injectable for tests; defaults to the real 5s-polling wait used against a live orchestrator. */
   sleep?: (ms: number) => Promise<void>;
@@ -52,7 +52,7 @@ function cidrContains(cidr: string, ip: string): boolean {
 /**
  * Every builtin the pluginhost image ships that's meant to be trusted on a
  * real deployment. Deliberately excludes `dns-mock` (T4.7's Pebble-only
- * test infrastructure) -- see docs/t5.3-decisions.md's closing note. Kept
+ * test infrastructure) -- see docs/internal/t5.3-decisions.md's closing note. Kept
  * as an explicit list rather than "all builtins" specifically so this list
  * has to be edited by hand when a new production plugin ships, instead of
  * silently trusting whatever the image happens to contain.

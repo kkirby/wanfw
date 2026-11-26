@@ -9,7 +9,7 @@ Agent execution plan for `wanfw-mvp-design-spec.md` v0.1. This document controls
 1. Commit the design spec verbatim to `docs/design-spec.md` before writing any code. All `Spec:` references below point at its section numbers.
 2. Work tasks in order within a phase. Tasks list explicit dependencies; do not start a task whose dependencies are incomplete.
 3. Each task ends with "Done when" criteria. Do not proceed until they pass. Each phase ends with a **Gate**; run the full gate checklist before starting the next phase.
-4. Maintain `docs/PROGRESS.md`: one line per task (id, status, date, deviations). If you must deviate from this plan or the spec, record it there with rationale before doing it.
+4. Maintain `docs/internal/PROGRESS.md`: one line per task (id, status, date, deviations). If you must deviate from this plan or the spec, record it there with rationale before doing it.
 5. Commit per task, message prefixed with the task id (`T2.6: pluginhost supervisor`).
 6. Security-relevant tasks (anything touching trust, grants, approvals, sockets, secrets) must include their negative tests in the same task. A security feature without its failure-path test is not done.
 7. Never "temporarily" violate an invariant from §2 below to make something easier to test. Build the test harness around the invariant instead.

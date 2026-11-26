@@ -4,7 +4,7 @@ This document is the spec's own §3 (Threat Model), reproduced verbatim below, p
 
 ---
 
-## §3 Threat Model (verbatim from `docs/wanfw-mvp-design-spec.md`)
+## §3 Threat Model (verbatim from `docs/internal/design-spec.md`)
 
 ### 3.1 Assets
 

@@ -24,7 +24,7 @@ export interface CoreStagesDeps {
 /**
  * load + migrate (§7): loadDesiredState already runs the migration chain in
  * memory (T3.1). The framework document comes from `StateStore.getFrameworkDoc`
- * (T5.3, `docs/t5.3-decisions.md`), not `wanfw_desired/framework.json` --
+ * (T5.3, `docs/internal/t5.3-decisions.md`), not `wanfw_desired/framework.json` --
  * a leftover file there from before the T5.3 cutover is never read, only
  * warned about once, so an operator upgrading mid-flight notices instead of
  * silently wondering why editing it does nothing.

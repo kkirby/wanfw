@@ -8,7 +8,7 @@ import { join } from "node:path";
 // rather than through the socket, since it's written once by `wanfwctl
 // init` (T5.3) and never changes after that.
 const STATUS_DIR = process.env.WANFW_STATUS_DIR ?? "/data/status";
-const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h (docs/t5.3-decisions.md)
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h (docs/internal/t5.3-decisions.md)
 
 interface SetupTokenFile {
   token: string;
@@ -16,7 +16,7 @@ interface SetupTokenFile {
 }
 
 /**
- * The one-time setup token `wanfwctl init` writes (docs/t5.3-decisions.md,
+ * The one-time setup token `wanfwctl init` writes (docs/internal/t5.3-decisions.md,
  * Decision 2) -- gates the first-run `/setup` page so the admin account
  * can only be claimed by whoever ran init on the host, not the first
  * person on the LAN to reach tier1:8443. Expired or missing is the same

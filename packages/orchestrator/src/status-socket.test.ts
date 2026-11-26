@@ -69,7 +69,7 @@ describe("status socket route allowlist (invariant #4 enforcement -- keep this g
     expect(mutatingLike).toEqual([]);
     // Deliberately stronger than the PUT/DELETE/PATCH filter above: the POST
     // set itself is pinned, so a new POST route cannot slip in silently --
-    // adding one requires amending this list on purpose (docs/t6-decisions.md).
+    // adding one requires amending this list on purpose (docs/internal/t6-decisions.md).
     const posts = STATUS_SOCKET_ROUTE_ALLOWLIST.filter((r) => r.method === "POST").map((r) => r.path).sort();
     expect(posts).toEqual(["/certs/:name/force-retry", "/nudge", "/validate"]);
   });
@@ -302,7 +302,7 @@ describe("status socket handlers (live HTTP over a real Unix socket)", () => {
     expect(res.status).toBe(503);
   });
 
-  describe("POST /certs/:name/force-retry (nudge-class trigger, docs/t6-decisions.md)", () => {
+  describe("POST /certs/:name/force-retry (nudge-class trigger, docs/internal/t6-decisions.md)", () => {
     async function bootWithCerts() {
       const { writeRenewalState } = await import("./certs/store.js");
       const certsDir = await mkdtemp(join(tmpdir(), "wanfw-status-certsdir-"));

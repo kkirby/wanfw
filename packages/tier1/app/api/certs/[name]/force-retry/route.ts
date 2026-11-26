@@ -6,7 +6,7 @@ import { isSessionValid } from "../../../../../lib/session-db";
 import { forceRetryCert } from "../../../../../lib/orch";
 
 /**
- * Cert force-retry (docs/t6-decisions.md decision 1): proxies the status
+ * Cert force-retry (docs/internal/t6-decisions.md decision 1): proxies the status
  * socket's nudge-class POST /certs/:name/force-retry. Session-cookie
  * protected like the plugin upload route; CSRF covered by the same-origin
  * fetch from the certs page plus Next's built-in Origin/Host enforcement

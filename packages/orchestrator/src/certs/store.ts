@@ -77,7 +77,7 @@ export function writeRenewalState(certsDir: string, name: string, state: Renewal
 }
 
 /**
- * Force-retry (status socket `POST /certs/:name/force-retry`, docs/t6-decisions.md):
+ * Force-retry (status socket `POST /certs/:name/force-retry`, docs/internal/t6-decisions.md):
  * clears failure backoff and pacing so the next reconcile's
  * `computeRenewalDecision` is eligible immediately. Keeps `lastSuccessAt`
  * and `lastError` (the UI keeps showing *why* it was failing until the next

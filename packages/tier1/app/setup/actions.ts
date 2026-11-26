@@ -11,7 +11,7 @@ export interface SetupActionState {
 }
 
 /**
- * First-run admin account creation (T5.3/T5.5, docs/t5.3-decisions.md
+ * First-run admin account creation (T5.3/T5.5, docs/internal/t5.3-decisions.md
  * Decision 2). Gated by two independent checks: no admin account exists
  * yet (once one does, this action -- and the page -- are permanently
  * dead, regardless of token), and the submitted token matches the

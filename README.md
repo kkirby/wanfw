@@ -1,85 +1,86 @@
 # wanfw
 
-A composable, self-hosted framework for exposing your own Docker services (Jellyfin, Kavita, Plex, whatever) to the WAN over automatic HTTPS -- without handing the exposed side of your stack a shared reverse proxy that also happens to hold your Docker socket.
+Put your self-hosted Docker services (Jellyfin, Kavita, Plex, anything with a web port) on the internet at `https://<name>.<your-domain>`, with real Let's Encrypt certificates, from a web UI, without giving the internet-facing side of your setup your Docker socket.
 
-Add a service through a web UI, review and approve anything that asks for real host access (a bind mount, a device, host networking) with one copyable CLI command, and get a working `https://service.yourdomain.tld` with a real Let's Encrypt certificate. Nothing is silently blocked -- powerful grants just require a deliberate, visible approval, and the worst ones (Docker socket access, `privileged`, raw disk devices) get an unmissable banner first.
-
-## Why
-
-The usual options for self-hosted WAN exposure are a single shared proxy with broad access (one compromise away from the whole host) or a fully isolated proxy-per-service setup (a new IP, cert, and router rule for every container). wanfw is the middle path: one shared framework, but every deployed service gets its own isolated network, and every action that could actually compromise the host is gated behind an explicit, out-of-band approval -- enforced by the one component with real Docker access, not just requested by the UI.
-
-## How it's built
-
-Three containers, one Docker Compose stack, deliberately drawn trust boundaries:
-
-- **tier1** -- the web UI. LAN/VPN-only by design. Can *propose* changes (add a service, request a bind mount) but has zero path to the Docker socket, admin credentials, or plugin execution -- it can't cause anything to actually happen on its own.
-- **orchestrator** -- the only container holding `/var/run/docker.sock`. Otherwise has no network of its own (`network_mode: none`). Every security-relevant mutation (trust, grants, approvals, secrets) lives behind its own admin socket, on no shared volume. Validates every plugin-emitted plan field-by-field against that plugin's actual granted capabilities before ever touching Docker.
-- **pluginhost** -- runs plugin code (network providers, DNS providers, cert issuers, deploy drivers). No Docker socket access of any kind. Plugins emit declarative plans; they never call Docker directly.
-
-See `docs/threat-model.md` for the full adversary model and what's actually guaranteed vs. accepted as a residual risk.
+- **Add a service in the web UI.** Start from a template or any image, pick a hostname, and save. It's live in about a minute.
+- **Certificates handle themselves.** Issued and renewed over DNS-01. Each service gets its own certificate, or you can use one wildcard. Your choice.
+- **Nothing gets host access silently.** A bind mount, a device, host networking or extra capabilities wait until you run `wanfwctl approve` on the host. It shows exactly what's being granted, and root-equivalent requests get a banner first.
+- **It tells you what's wrong.** Every service shows its container state, certificate and actual error. `wanfwctl doctor` checks the whole chain.
 
 ## Quickstart
 
+On a Linux host with Docker and Compose v2, a domain on Namecheap, and [Namecheap API access](https://ap.www.namecheap.com/settings/tools/apiaccess/) enabled for this host's IP:
+
 ```sh
 git clone <this repo> wanfw && cd wanfw
-docker compose -f deploy/docker-compose.yml up -d --build
-alias wanfwctl='docker exec -i wanfw-orchestrator wanfwctl-inner'
-wanfwctl init
+./deploy/install.sh
 ```
 
-The wizard asks for your domain, DNS provider credentials, and ACME email, then prints the exact DNS record and port-forward instructions plus a one-time setup token for tier1's web UI (`http://<host-LAN-IP>:8443/setup`).
+The installer checks prerequisites, builds and starts the stack, and puts `wanfwctl` on your PATH. Then it runs the setup wizard, which asks for:
+- your domain;
+- your Namecheap credentials, checked on the spot;
+- the certificate mode;
+- bridge or macvlan networking, with your host's network detected for you.
 
-Full walkthrough, including adding a service and the approval workflow, in **`docs/operator-guide.md`**.
-
-## Repo layout
+At the end it prints exactly what to do next:
 
 ```
-packages/
-  core-schemas/     shared JSON Schemas, canonical JSON, hashing -- the wire contracts everything else depends on
-  orchestrator/      the only Docker-socket-holding component; reconcile pipeline, host API, trust/grant/approval flow
-  pluginhost/        spawns and supervises plugin child processes; zero Docker access
-  plugin-sdk/         types + a thin host-API client for plugin authors
-  tier1/              the web UI (Next.js)
-  wanfwctl/            the operator CLI, runs inside the orchestrator container
-plugins/
-  deploy-docker/       turns a service document into a container spec
-  network-bridge/      default network provider: publishes 443/80 on the host
-  network-macvlan/     dedicated-LAN-IP network provider
-  proxy-caddy/         renders the reverse-proxy config
-  dns-namecheap/       DNS-01 challenge record management
-  cert-letsencrypt-dns01/  ACME DNS-01 cert issuance
-  dns-mock/            Pebble-only test infrastructure, never trusted on a real deployment
-deploy/                 Dockerfiles + docker-compose.yml
-test/integration/        live-Docker acceptance suites (not mocked)
-docs/                    operator guide, threat model, plugin authoring guide, design spec, build progress log
+1. Point DNS: *.example.com A 203.0.113.7
+2. Forward on your router: WAN:443 -> 192.168.1.10:443, WAN:80 -> 192.168.1.10:80
+3. Open http://192.168.1.10:8443/setup and enter setup token: ...
 ```
+
+Do those three things, then add your first service in the web UI. **[docs/operator-guide.md](docs/operator-guide.md)** walks through all of it, with Jellyfin as the example.
+
+## Day to day
+
+```sh
+wanfwctl status            # is everything up? what's the proxy's address? what's wrong?
+wanfwctl services          # one line per service: phase, hostname, container, cert, problem
+wanfwctl approve           # review and approve a service that's waiting for host access
+wanfwctl logs <service>    # a service's container logs (`logs proxy` for the proxy)
+wanfwctl doctor            # check everything, with the fix for each failure
+wanfwctl upgrade           # pull, rebuild, restart; built-in plugins re-trust themselves
+```
+
+When something's off, start with [docs/troubleshooting.md](docs/troubleshooting.md).
+
+## How it's put together
+
+Three containers with deliberately narrow trust:
+
+- **tier1**: the web UI, on your LAN at port 8443. It can *propose* changes (write a service definition) but can't make anything happen on its own: no Docker socket, no admin socket, no plugin execution.
+- **orchestrator**: the only container with the Docker socket, and it has no network. It reconciles what's desired against what's running, and checks every plan against what each plugin was actually granted before touching Docker.
+- **pluginhost**: runs the plugins (deploy, networking, proxy config, DNS, certificates) as sandboxed child processes. Plugins return plans; they never call Docker.
+
+[docs/architecture.md](docs/architecture.md) explains how a change flows through the system, and [docs/threat-model.md](docs/threat-model.md) covers what that protects against and what it doesn't.
 
 ## Documentation
 
-- **`docs/operator-guide.md`** -- install, first-run wizard, adding a service, network provider choice, day-to-day CLI reference.
-- **`docs/threat-model.md`** -- the adversary model, what's guaranteed, what's accepted as residual risk, and every deliberate concession this project has made, documented rather than hidden.
-- **`docs/plugin-authoring.md`** -- writing a third-party plugin: manifest format, capability scopes, the task/RPC contract, packaging.
-- **`docs/wanfw-mvp-design-spec.md`** -- the full design spec this implementation was built from.
-- **`docs/PROGRESS.md`** -- a detailed, task-by-task build log, including every real bug found during live verification and how it was fixed.
+| | |
+|---|---|
+| [Operator guide](docs/operator-guide.md) | Install, first service, approvals, networking, certificates, upgrade, backup, uninstall |
+| [Troubleshooting](docs/troubleshooting.md) | By symptom: what to run and what it means |
+| [Architecture](docs/architecture.md) | The containers, the reconcile pipeline, where state lives |
+| [Threat model](docs/threat-model.md) | Guarantees, residual risks, and deliberate concessions |
+| [Plugin authoring](docs/plugin-authoring.md) | Writing a third-party plugin |
+| [Staging LE runbook](docs/staging-le-runbook.md) | Testing against Let's Encrypt staging before production |
+
+`docs/internal/` holds the original design spec, the build plan and the build log. They're useful for archaeology, but they don't describe the current behavior.
 
 ## Development
 
 ```sh
 pnpm install
-pnpm -r build
-pnpm -r typecheck
-pnpm -r test          # unit tests, per package
-bash test/integration/run.sh                  # §12.5 isolation assertions, live Docker
-bash test/integration/m1-plugin-runtime.sh    # trust/grant/timeout negative acceptance, live Docker
-bash test/integration/pebble-e2e.sh           # real ACME DNS-01 flow against a local Pebble CA
+pnpm -r build && pnpm -r typecheck && pnpm -r test
+bash test/integration/run.sh                # container isolation, live Docker
+bash test/integration/m1-plugin-runtime.sh  # plugin trust, grants, timeouts
+bash test/integration/macvlan.sh            # macvlan pinning, adoption, fault isolation
+bash test/integration/pebble-e2e.sh         # real ACME DNS-01 against Pebble, both cert modes
 ```
 
-The integration suites bring up the real compose stack, exercise it, and tear themselves down -- they need a working Docker daemon, nothing else.
-
-## Status
-
-MVP complete (Gate M5) -- see `docs/PROGRESS.md` for the full build history and what's been live-verified where. Post-MVP hardening (per-plugin network isolation, additional DNS/deploy providers, multi-host) is out of scope for v1 and tracked in the design spec's own residual-risk section rather than promised here.
+The integration suites bring up the real compose stack, exercise it and tear it down. They only need a Docker daemon.
 
 ## License
 
-Public domain -- see `LICENSE` (Unlicense).
+Public domain. See `LICENSE` (Unlicense).

@@ -54,7 +54,7 @@ export interface AdminSocketDeps {
   gateSnapshotHolder: GateSnapshotHolder;
   onApprovalChange?: () => void;
   onCertChange?: () => void;
-  /** Triggers a reconcile after the framework doc changes (T5.3, docs/t5.3-decisions.md) -- same pattern as onApprovalChange/onCertChange. */
+  /** Triggers a reconcile after the framework doc changes (T5.3, docs/internal/t5.3-decisions.md) -- same pattern as onApprovalChange/onCertChange. */
   onFrameworkChange?: () => void;
   /** `wanfwctl reconcile`: run a reconcile now instead of waiting for the next trigger. */
   onReconcileRequested?: () => void;
@@ -533,7 +533,7 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
     return { status: 200, body: { name, requested: true } };
   });
 
-  // -- framework document (T5.3, docs/t5.3-decisions.md) -------------------
+  // -- framework document (T5.3, docs/internal/t5.3-decisions.md) -------------------
   // The framework doc lives in wanfw_state, authored only here -- never
   // wanfw_desired, which tier1 (not admin.sock) writes and the orchestrator
   // only ever reads (§12.5's tier1/orchestrator trust split). Validated at

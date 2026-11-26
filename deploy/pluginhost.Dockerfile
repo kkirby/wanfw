@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux \
 # distinct uid); dropping privilege from the supervisor to wanfw-plugin at
 # spawn time requires the supervisor to hold CAP_SETUID/CAP_SETGID, which is
 # real complexity ADR-3 itself flags as a rejected-alternative tradeoff.
-# Deviation for T2.6 (recorded in PROGRESS.md): the supervisor runs as
+# Deviation for T2.6 (recorded in docs/internal/PROGRESS.md): the supervisor runs as
 # `wanfw` non-root and children currently inherit that same uid rather than
 # `wanfw-plugin` -- no privileged parent, so no cross-uid separation yet.
 # Revisit with T6.3 hardening (grant CAP_SETUID+CAP_SETGID and drop them

@@ -343,7 +343,7 @@ export interface ContainerStats {
   memoryLimitBytes: number;
 }
 
-/** Last `tail` log lines of a managed container -- 404s for anything not labeled wanfw.managed=true (docs/t6-decisions.md decision 3). */
+/** Last `tail` log lines of a managed container -- 404s for anything not labeled wanfw.managed=true (docs/internal/t6-decisions.md decision 3). */
 export async function getContainerLogs(name: string, tail = 200): Promise<OrchRequestResult> {
   return orchRequest("GET", `/containers/${encodeURIComponent(name)}/logs?tail=${tail}`);
 }
@@ -352,7 +352,7 @@ export async function getContainerStats(name: string): Promise<OrchRequestResult
   return orchRequest("GET", `/containers/${encodeURIComponent(name)}/stats`);
 }
 
-/** Nudge-class trigger (docs/t6-decisions.md decision 1): clears the cert's renewal backoff and fires a reconcile. The one deliberate non-GET besides /nudge this module ever sends. */
+/** Nudge-class trigger (docs/internal/t6-decisions.md decision 1): clears the cert's renewal backoff and fires a reconcile. The one deliberate non-GET besides /nudge this module ever sends. */
 export async function forceRetryCert(name: string): Promise<OrchRequestResult> {
   return orchRequest("POST", `/certs/${encodeURIComponent(name)}/force-retry`);
 }
