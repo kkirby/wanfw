@@ -51,7 +51,19 @@ export function serviceErrors(ctx: ReconcileRunContext): Map<string, ServiceErro
 /** Records a service's failure (its first one wins -- later stages skip it, so there's normally only one). */
 export function recordServiceError(ctx: ReconcileRunContext, error: ServiceError): void {
   const errors = serviceErrors(ctx);
-  if (!errors.has(error.serviceId)) errors.set(error.serviceId, error);
+  if (!errors.has(error.serviceId)) errors.set(error.serviceId, { ...error, message: readableDockerError(error.message) });
+}
+
+/**
+ * Docker API errors arrive as "(HTTP code 400) bad parameter - <what's
+ * actually wrong>"; the operator only needs the part after the dash, plus
+ * a hint for the most common one.
+ */
+export function readableDockerError(message: string): string {
+  const stripped = message.replace(/^\(HTTP code \d{3}\) [a-z ]+ - /, "").trim();
+  const missingBind = /bind source path does not exist: (\S+)/.exec(stripped);
+  if (missingBind) return `${stripped} -- create ${missingBind[1]} on the host, or fix the mount in the service's settings`;
+  return stripped;
 }
 
 export function serviceFailed(ctx: ReconcileRunContext, serviceId: string): boolean {

@@ -3,5 +3,83 @@
 # orchestrator container. Requires Docker rights on the host, which is the
 # correct bar -- whoever can exec into the orchestrator already owns the
 # host in this threat model (ADR-6).
+#
+# Two things only the host can do are handled here, not in the container:
+#   - `wanfwctl upgrade` rebuilds the images from this checkout;
+#   - `wanfwctl init` gets this host's network (the orchestrator runs with
+#     network_mode: none and can't see it) as defaults.
 set -euo pipefail
-exec docker exec -i wanfw-orchestrator wanfwctl-inner "$@"
+
+# Resolve this script through symlinks (install.sh links it into
+# /usr/local/bin) to find the checkout it belongs to.
+resolve() {
+  local p="$1"
+  while [ -L "$p" ]; do
+    local target
+    target="$(readlink "$p")"
+    case "$target" in /*) p="$target" ;; *) p="$(cd "$(dirname "$p")" && pwd)/$target" ;; esac
+  done
+  printf '%s\n' "$(cd "$(dirname "$p")" && pwd)"
+}
+DEPLOY_DIR="$(resolve "${BASH_SOURCE[0]}")"
+COMPOSE=(docker compose -f "$DEPLOY_DIR/docker-compose.yml")
+
+# This host's default-route interface, gateway, LAN subnet and LAN IP (Linux; empty elsewhere).
+detect_host_network() {
+  command -v ip >/dev/null 2>&1 || return 0
+  local route iface gateway subnet lan_ip
+  route="$(ip -4 route show default 2>/dev/null | head -n1)"
+  iface="$(awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' <<<"$route")"
+  gateway="$(awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' <<<"$route")"
+  [ -n "$iface" ] || return 0
+  subnet="$(ip -4 route show dev "$iface" scope link proto kernel 2>/dev/null | awk 'NR == 1 {print $1}')"
+  lan_ip="$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
+  printf 'WANFW_HOST_IFACE=%s\nWANFW_HOST_GATEWAY=%s\nWANFW_HOST_SUBNET=%s\nWANFW_HOST_LAN_IP=%s\n' "$iface" "$gateway" "$subnet" "$lan_ip"
+}
+
+wait_for_orchestrator() {
+  for _ in $(seq 1 60); do
+    docker exec -i wanfw-orchestrator wanfwctl-inner status --json >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  echo "error: the orchestrator didn't come up within 2 minutes -- check: docker logs wanfw-orchestrator" >&2
+  return 1
+}
+
+if [ "${1:-}" = "upgrade" ]; then
+  shift
+  pull=1
+  for arg in "$@"; do
+    case "$arg" in
+      --no-pull) pull=0 ;;
+      -h | --help)
+        echo "usage: wanfwctl upgrade [--no-pull]"
+        echo "  Pulls this checkout (fast-forward only) and rebuilds/restarts the wanfw images."
+        echo "  Built-in plugins re-trust themselves from the new images; services keep running."
+        exit 0
+        ;;
+      *) echo "error: unknown option $arg" >&2; exit 2 ;;
+    esac
+  done
+  if [ "$pull" = 1 ] && git -C "$DEPLOY_DIR/.." rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+    echo "==> Updating the checkout"
+    git -C "$DEPLOY_DIR/.." pull --ff-only
+  fi
+  echo "==> Rebuilding and restarting wanfw"
+  "${COMPOSE[@]}" up -d --build
+  wait_for_orchestrator
+  exec docker exec -i wanfw-orchestrator wanfwctl-inner status
+fi
+
+exec_flags=(-i)
+# A real terminal on both ends: give the CLI a TTY (prompts, hidden secret
+# input). Piped input or output stays plain so scripts get clean output.
+if [ -t 0 ] && [ -t 1 ]; then exec_flags=(-it); fi
+
+if [ "${1:-}" = "init" ]; then
+  while IFS= read -r kv; do
+    [ -n "${kv#*=}" ] && exec_flags+=(-e "$kv")
+  done < <(detect_host_network)
+fi
+
+exec docker exec "${exec_flags[@]}" wanfw-orchestrator wanfwctl-inner "$@"

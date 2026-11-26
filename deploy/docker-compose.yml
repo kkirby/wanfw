@@ -48,6 +48,8 @@ services:
       # `wanfw_certs`/`wanfw_proxycfg` `paths.ts` defaults to.
       WANFW_CERTS_VOLUME_NAME: wanfw_wanfw_certs
       WANFW_PROXYCFG_VOLUME_NAME: wanfw_wanfw_proxycfg
+      # This host's LAN IP, for exact router instructions; install.sh writes it to deploy/.env.
+      WANFW_HOST_LAN_IP: ${WANFW_HOST_LAN_IP:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - wanfw_desired:/data/desired:ro
