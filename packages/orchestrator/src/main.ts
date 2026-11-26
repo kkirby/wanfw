@@ -31,6 +31,7 @@ import {
 import { buildRealDockerClient } from "./execute/index.js";
 import { currentCertPaths, listCerts, readRenewalState, writeRenewalState } from "./certs/store.js";
 import { writePluginStatus } from "./status/plugin-status.js";
+import { inFlightInvocations } from "./trust/in-flight.js";
 
 const log = createLogger("orchestrator");
 const paths = resolvePaths();
@@ -221,6 +222,7 @@ const hostApiDispatch = buildHostApiDispatcher({
   onCertChange: () => void reconcileEngine.trigger("cert-store"),
   probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
   writePluginStatus: (doc) => writePluginStatus(paths.statusDir, doc),
+  inFlight: inFlightInvocations,
 });
 const pluginServer = listenPluginSocket(
   paths.pluginSocketPath,

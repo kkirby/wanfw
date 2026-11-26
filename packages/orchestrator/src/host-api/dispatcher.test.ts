@@ -8,6 +8,7 @@ import { buildHostApiDispatcher, CapabilityError, createKeyedMutex } from "./dis
 import type { FrameworkRolesHolder } from "../reconciler/core-stages.js";
 import type { PluginInvoker, PluginInvokeResult } from "../reconciler/plan-stage.js";
 import { currentCertPaths } from "../certs/store.js";
+import { InFlightInvocations } from "../trust/in-flight.js";
 import type { PluginStatusDoc } from "@wanfw/core-schemas";
 
 describe("buildHostApiDispatcher", () => {
@@ -24,6 +25,7 @@ describe("buildHostApiDispatcher", () => {
     pluginInvoker?: PluginInvoker;
     probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
     writePluginStatus?: (doc: PluginStatusDoc) => Promise<void>;
+    inFlight?: InFlightInvocations;
   }) {
     const dir = mkdtempSync(join(tmpdir(), "wanfw-hostapi-"));
     dirs.push(dir);
@@ -47,6 +49,7 @@ describe("buildHostApiDispatcher", () => {
       pluginInvoker,
       probeNetwork: options?.probeNetwork,
       writePluginStatus: options?.writePluginStatus,
+      inFlight: options?.inFlight,
     });
     return { dispatch, store, secretsDir, certsDir, bundlesDir, rolesHolder };
   }
@@ -622,6 +625,34 @@ describe("buildHostApiDispatcher", () => {
       const lock = createKeyedMutex();
       await expect(lock("z", async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
       await expect(lock("z", async () => "ok")).resolves.toBe("ok");
+    });
+  });
+
+  describe("in-flight invocation check (defense in depth against host.call impersonation)", () => {
+    it("accepts a call whose (invocationId, pluginId) is an invocation currently in flight", async () => {
+      const inFlight = new InFlightInvocations();
+      inFlight.begin("inv-1", "some-plugin");
+      const { dispatch, store } = freshDispatcher({ inFlight });
+      store.setPluginKv("some-plugin", "k", "v");
+      await expect(dispatch({ invocationId: "inv-1", pluginId: "some-plugin", method: "state.get", args: { key: "k" } })).resolves.toEqual({ value: "v" });
+    });
+
+    it("refuses a call claiming another plugin's identity on a real invocation id", async () => {
+      const inFlight = new InFlightInvocations();
+      inFlight.begin("inv-1", "deploy-docker");
+      const { dispatch } = freshDispatcher({ inFlight });
+      await expect(
+        dispatch({ invocationId: "inv-1", pluginId: "dns-namecheap", method: "secrets.get", args: { name: "dns-namecheap/api-key" } }),
+      ).rejects.toThrow(CapabilityError);
+    });
+
+    it("refuses a call for an invocation that already finished, or was never started", async () => {
+      const inFlight = new InFlightInvocations();
+      inFlight.begin("inv-1", "p");
+      inFlight.end("inv-1");
+      const { dispatch } = freshDispatcher({ inFlight });
+      await expect(dispatch({ invocationId: "inv-1", pluginId: "p", method: "state.get", args: { key: "k" } })).rejects.toThrow(/no in-flight invocation/);
+      await expect(dispatch({ invocationId: "never", pluginId: "p", method: "state.get", args: { key: "k" } })).rejects.toThrow(/no in-flight invocation/);
     });
   });
 });

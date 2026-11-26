@@ -3,6 +3,7 @@ import type { StateStore } from "../state-store/store.js";
 import type { AuditLog } from "../audit-log.js";
 import type { PluginConnectionHolder } from "../admin-socket.js";
 import { TrustFlowError } from "./trust-flow.js";
+import { inFlightInvocations, type InFlightInvocations } from "./in-flight.js";
 
 export interface InvokeLimits {
   wallMs: number;
@@ -15,6 +16,8 @@ export interface InvokePluginDeps {
   auditLog: AuditLog;
   pluginConnectionHolder: PluginConnectionHolder;
   bundlesDir: string;
+  /** Defaults to the process-wide registry the host API dispatcher checks. */
+  inFlight?: InFlightInvocations;
 }
 
 export interface InvocationOutcome {
@@ -49,6 +52,8 @@ export async function invokeTrustedPlugin(
   }
 
   const invocationId = randomUUID();
+  const inFlight = deps.inFlight ?? inFlightInvocations;
+  inFlight.begin(invocationId, pluginId);
 
   try {
     const result = (await connection.call("invoke", {
@@ -75,5 +80,7 @@ export async function invokeTrustedPlugin(
       });
     }
     throw err;
+  } finally {
+    inFlight.end(invocationId);
   }
 }

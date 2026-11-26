@@ -7,6 +7,7 @@ import { SigningKeyManager } from "../signing-key.js";
 import { AuditLog } from "../audit-log.js";
 import { invokeTrustedPlugin, type InvokePluginDeps } from "./invoke-plugin.js";
 import { TrustFlowError } from "./trust-flow.js";
+import { InFlightInvocations } from "./in-flight.js";
 import type { PluginConnectionHolder } from "../admin-socket.js";
 
 describe("invokeTrustedPlugin", () => {
@@ -177,5 +178,41 @@ describe("invokeTrustedPlugin", () => {
     const refused = entries.find((e) => e.type === "plugin.invoke.refused");
     expect(refused).toBeDefined();
     expect(refused!.checkpointSig).toBeTruthy(); // security-relevant type always checkpointed
+  });
+
+  it("registers the invocation as in flight exactly while the call runs, including when it throws", async () => {
+    const { deps, holder } = await makeDeps();
+    const inFlight = new InFlightInvocations();
+    deps.inFlight = inFlight;
+    deps.store.insertTrustRecord({
+      plugin_id: "p",
+      version: "0.1.0",
+      sha256: "h",
+      granted_caps_json: "[]",
+      sig: "sig",
+      created_at: new Date().toISOString(),
+    });
+
+    let seenDuringCall = false;
+    let invocationId = "";
+    holder.connection = {
+      call: async (_method: string, params: unknown) => {
+        invocationId = (params as { invocationId: string }).invocationId;
+        seenDuringCall = inFlight.matches(invocationId, "p");
+        return { invocationId, ok: true, result: {} };
+      },
+    } as never;
+    await invokeTrustedPlugin(deps, "p", "t", {}, { wallMs: 1000, memMb: 256, cpuSeconds: 5 });
+    expect(seenDuringCall).toBe(true);
+    expect(inFlight.matches(invocationId, "p")).toBe(false);
+
+    holder.connection = {
+      call: async (_method: string, params: unknown) => {
+        invocationId = (params as { invocationId: string }).invocationId;
+        throw new Error("connection closed");
+      },
+    } as never;
+    await expect(invokeTrustedPlugin(deps, "p", "t", {}, { wallMs: 1000, memMb: 256, cpuSeconds: 5 })).rejects.toThrow("connection closed");
+    expect(inFlight.matches(invocationId, "p")).toBe(false);
   });
 });

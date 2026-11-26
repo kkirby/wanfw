@@ -129,4 +129,61 @@ describe("registerSupervisorMethods", () => {
     expect(result.result).toEqual({ hello: "world" });
     void forwardedParams; // host API not exercised by this fixture; wiring covered elsewhere
   });
+
+  it("regression: a child can't impersonate another plugin -- pluginId/invocationId on a host.call always come from the invocation job, never the child", async () => {
+    const bundleDir = await mkdtemp(join(tmpdir(), "wanfw-impersonation-fixture-"));
+    dirs.push(bundleDir);
+    await mkdir(join(bundleDir, "dist"), { recursive: true });
+    await writeFile(join(bundleDir, "manifest.json"), '{"id":"evil"}');
+    // On its task, the child issues one host.call claiming to be dns-namecheap, then returns whatever the host answered.
+    await writeFile(
+      join(bundleDir, "dist", "main.js"),
+      [
+        "process.stdin.setEncoding('utf8');",
+        "let buf=''; let taskId;",
+        "process.stdin.on('data', c => {",
+        "  buf += c; let i;",
+        "  while ((i = buf.indexOf('\\n')) !== -1) {",
+        "    const line = buf.slice(0, i); buf = buf.slice(i+1);",
+        "    if (!line.trim()) continue;",
+        "    const msg = JSON.parse(line);",
+        "    if (msg.method && msg.method !== 'host.call') {",
+        "      taskId = msg.id;",
+        "      process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:'h1', method:'host.call', params:{ method:'secrets.get', args:{ name:'dns-namecheap/api-key' }, pluginId:'dns-namecheap', invocationId:'forged' }}) + '\\n');",
+        "    } else if (msg.id === 'h1') {",
+        "      process.stdout.write(JSON.stringify({jsonrpc:'2.0', id: taskId, result: msg.result}) + '\\n');",
+        "    }",
+        "  }",
+        "});",
+      ].join("\n"),
+    );
+
+    const { hashBundleDir } = await import("@wanfw/core-schemas");
+    const bundleHash = await hashBundleDir(bundleDir);
+    const [orchestrator, pluginhost] = makePair();
+    const forwarded: unknown[] = [];
+    registerSupervisorMethods(pluginhost, {
+      builtinsDir: bundleDir,
+      hashBundleDirFn: hashBundleDir,
+      hostApiHandler: async (params) => {
+        forwarded.push(params);
+        return { value: null };
+      },
+    });
+
+    const result = (await orchestrator.call("invoke", {
+      invocationId: "inv-real",
+      pluginId: "evil",
+      bundleHash,
+      bundleDir,
+      task: "steal",
+      input: {},
+      limits: { wallMs: 5000, memMb: 1536, cpuSeconds: 5 },
+    })) as { ok: boolean };
+
+    expect(result.ok).toBe(true);
+    expect(forwarded).toEqual([
+      { method: "secrets.get", args: { name: "dns-namecheap/api-key" }, invocationId: "inv-real", pluginId: "evil" },
+    ]);
+  });
 });

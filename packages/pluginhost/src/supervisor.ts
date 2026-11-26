@@ -115,10 +115,16 @@ export function registerSupervisorMethods(connection: JsonRpcConnection, deps: S
     // Every child-originated host API call is tagged with this invocation's
     // id before forwarding upstream: the orchestrator's grant store is
     // authoritative, keyed by (pluginId, invocationId context), never trusting
-    // anything the child claims about itself (§6.5).
+    // anything the child claims about itself (§6.5). Only `method` and
+    // `args` are taken from the child, and the identity fields are set
+    // from the job itself -- this used to spread the child's params AFTER
+    // them, so a plugin could put its own `pluginId` in a host.call and be
+    // checked against (and handed the secrets of) any other plugin's grants.
     const runnerDeps: ChildRunnerDeps = {
-      hostApiHandler: (params: unknown) =>
-        deps.hostApiHandler({ invocationId: job.invocationId, pluginId: job.pluginId, ...(params as object) }),
+      hostApiHandler: (params: unknown) => {
+        const { method, args } = (params ?? {}) as { method?: unknown; args?: unknown };
+        return deps.hostApiHandler({ method, args, invocationId: job.invocationId, pluginId: job.pluginId });
+      },
       hashBundleDirFn: deps.hashBundleDirFn,
       runAsUid: deps.runAsUid,
       runAsGid: deps.runAsGid,

@@ -8,6 +8,7 @@ import { storeCert } from "../certs/store.js";
 import { readManifest } from "../dependency-resolution/resolve.js";
 import type { FrameworkRolesHolder } from "../reconciler/core-stages.js";
 import type { PluginInvoker } from "../reconciler/plan-stage.js";
+import type { InFlightInvocations } from "../trust/in-flight.js";
 
 export class CapabilityError extends Error {}
 
@@ -60,6 +61,8 @@ export interface HostApiDispatcherDeps {
   probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
   /** `status.report` persistence: a plain function (house style, see `probeNetwork`) that stores the orchestrator-stamped status doc at wanfw_status/plugins/<id>.json. */
   writePluginStatus?: (doc: PluginStatusDoc) => Promise<void>;
+  /** When set, a host call is accepted only if its (invocationId, pluginId) is an invocation the orchestrator currently has in flight (see trust/in-flight.ts). main.ts always wires the real registry. */
+  inFlight?: InFlightInvocations;
 }
 
 /**
@@ -245,7 +248,10 @@ export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: un
   };
 
   return async (params: unknown): Promise<unknown> => {
-    const { pluginId, method, args } = params as HostApiCallParams;
+    const { invocationId, pluginId, method, args } = params as HostApiCallParams;
+    if (deps.inFlight && !deps.inFlight.matches(invocationId, pluginId)) {
+      throw new CapabilityError(`host call refused: no in-flight invocation ${String(invocationId)} for plugin ${String(pluginId)}`);
+    }
     const handler = handlers[method];
     if (!handler) {
       throw new CapabilityError(`unknown host API method: ${method}`);
