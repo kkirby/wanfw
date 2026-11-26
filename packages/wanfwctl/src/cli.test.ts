@@ -784,4 +784,18 @@ describe("wanfwctl-inner CLI", () => {
     expect(out.lines.some((l) => l.includes("nothing to remove"))).toBe(true);
     expect(out.lines.some((l) => l.includes("docker compose down"))).toBe(true);
   });
+
+  it("status: in bridge mode, never presents the proxy's Docker-internal address as something to forward to", async () => {
+    const socketPath = await bootAdminSocket({
+      phase: "live",
+      ts: "x",
+      version: "0.1.0",
+      exposure: { provider: "network-bridge", driver: "bridge", actualIp: "172.20.0.2", pinned: false, hostPorts: [443, 80], proxyState: "running", forwardInstructions: ["WAN:443 -> 192.168.1.10:443"], problems: [] },
+    });
+    const out = captureOutput();
+    await runCli(["status"], { adminSocketPath: socketPath, ...out });
+    const text = out.lines.join("\n");
+    expect(text).not.toMatch(/172\.20\.0\.2/);
+    expect(text).toMatch(/published on this host's ports: 443, 80/);
+  });
 });

@@ -63,7 +63,8 @@ export function formatStatus(body: StatusBody, now: Date = new Date()): string {
   const network = [x.driver, x.parent ? `on ${x.parent}` : undefined].filter(Boolean).join(" ");
   lines.push(`Proxy exposure: ${x.provider ?? "no network provider"}${network ? ` (${network})` : ""}`);
   lines.push(`  proxy container: ${x.proxyState ?? "missing"}`);
-  if (x.actualIp) {
+  // Only a macvlan address is something the router forwards to; on a bridge network it's Docker-internal.
+  if (x.actualIp && x.driver === "macvlan") {
     lines.push(`  proxy address:   ${x.actualIp}${x.pinned ? " (pinned)" : " (not pinned yet)"}${x.mac ? `  MAC ${x.mac}` : ""}`);
   } else if (x.hostPorts && x.hostPorts.length > 0) {
     lines.push(`  published on this host's ports: ${x.hostPorts.join(", ")}`);

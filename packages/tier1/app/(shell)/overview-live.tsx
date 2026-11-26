@@ -107,7 +107,8 @@ function ExposureCard({ data }: { data: Overview }) {
             {x.provider ?? "no network provider"}
             {x.driver ? ` · ${x.driver}${x.parent ? ` on ${x.parent}` : ""}` : ""} · proxy {x.proxyState ?? "missing"}
           </Text>
-          {x.actualIp && (
+          {/* On a bridge network the proxy's address is Docker-internal and means nothing to the router; only a macvlan address is a forward target. */}
+          {x.actualIp && x.driver === "macvlan" && (
             <Group gap="xs">
               <Text size="sm">Proxy address</Text>
               <Badge variant="light" size="lg">

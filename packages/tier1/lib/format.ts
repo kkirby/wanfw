@@ -28,5 +28,6 @@ export function daysUntil(iso: string, now: number = Date.now()): number {
 /** An ISO timestamp as a short, unambiguous local date+time (with zone), rendered in the VIEWER's browser. */
 export function localTime(iso: string | undefined | null): string {
   if (!iso) return "—";
-  return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", timeZoneName: "short" });
+  // (dateStyle/timeStyle can't be combined with timeZoneName -- Intl throws.)
+  return new Date(iso).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
 }

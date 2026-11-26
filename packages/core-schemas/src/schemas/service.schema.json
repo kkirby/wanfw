@@ -1,30 +1,78 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wanfw.dev/schemas/service.schema.json",
-  "title": "Service document spec (§5.4)",
+  "title": "Service document spec (\u00a75.4)",
   "type": "object",
   "properties": {
     "deploy": {
       "type": "object",
-      "description": "Open anchor. At runtime the composed schema (§5.5) mounts the bound deploy plugin's configSchema here. Core only requires the discriminator field.",
+      "description": "What to run.",
       "properties": {
-        "plugin": { "type": "string", "minLength": 1 }
+        "plugin": {
+          "type": "string",
+          "minLength": 1
+        }
       },
-      "required": ["plugin"]
+      "required": [
+        "plugin"
+      ],
+      "title": "Container"
     },
     "expose": {
       "type": "object",
       "properties": {
-        "hostname": { "type": "string", "minLength": 1 },
-        "backendPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "backendProtocol": { "type": "string", "enum": ["http", "https"] },
-        "isolationTier": { "type": "string", "enum": ["standard", "quarantine"], "default": "standard" },
-        "removeVolumesOnDelete": { "type": "boolean", "default": false }
+        "hostname": {
+          "type": "string",
+          "minLength": 1,
+          "title": "Hostname",
+          "description": "The full name it will answer on, e.g. jellyfin.example.com. Must be under your domain to get a certificate."
+        },
+        "backendPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "title": "Container port",
+          "description": "The port the service listens on inside its container, e.g. 8096 for Jellyfin."
+        },
+        "backendProtocol": {
+          "type": "string",
+          "enum": [
+            "http",
+            "https"
+          ],
+          "title": "Container protocol",
+          "description": "http for almost everything; https only if the service itself serves TLS."
+        },
+        "isolationTier": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "quarantine"
+          ],
+          "default": "standard",
+          "title": "Isolation tier",
+          "description": "Leave as standard."
+        },
+        "removeVolumesOnDelete": {
+          "type": "boolean",
+          "default": false,
+          "title": "Delete volumes with the service",
+          "description": "If set, deleting this service also deletes its named volumes (its data). Off by default."
+        }
       },
-      "required": ["hostname", "backendPort", "backendProtocol"],
-      "additionalProperties": false
+      "required": [
+        "hostname",
+        "backendPort",
+        "backendProtocol"
+      ],
+      "additionalProperties": false,
+      "title": "Web address",
+      "description": "How the service is reached over HTTPS."
     }
   },
-  "required": ["deploy", "expose"],
+  "required": [
+    "deploy",
+    "expose"
+  ],
   "additionalProperties": false
 }

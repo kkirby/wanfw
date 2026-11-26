@@ -33,8 +33,9 @@ export function validateDocument(schema: JsonSchemaLike, data: unknown): FormVal
       const params = err.params as { missingProperty?: string; additionalProperty?: string };
       const child = err.keyword === "required" ? params.missingProperty : err.keyword === "additionalProperties" ? params.additionalProperty : undefined;
       const path = (child ? (base ? `${base}.${child}` : child) : base) || "(root)";
+      const minLength = err.keyword === "minLength" && (err.params as { limit?: number }).limit === 1;
       const message =
-        err.keyword === "required"
+        err.keyword === "required" || minLength
           ? "is required"
           : err.keyword === "additionalProperties"
             ? "isn't a recognized setting"

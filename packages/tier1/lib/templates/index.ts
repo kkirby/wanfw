@@ -81,7 +81,7 @@ export const SERVICE_TEMPLATES: ServiceTemplate[] = [
     serviceId: "",
     displayName: "",
     spec: (domain) => ({
-      deploy: { image: "", restart: "unless-stopped" },
+      deploy: { restart: "unless-stopped" },
       expose: { hostname: `app.${domain}`, backendPort: 80, backendProtocol: "http" },
     }),
   },
