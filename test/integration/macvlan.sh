@@ -108,8 +108,9 @@ else
 fi
 
 MAC_BEFORE=$(docker inspect -f '{{(index .NetworkSettings.Networks "wanfw_exposure").MacAddress}}' wanfw-proxy 2>/dev/null || echo "")
+PROXY_ID_BEFORE=$(docker inspect -f '{{.Id}}' wanfw-proxy 2>/dev/null || echo "")
 
-echo "==> [3/4] Adding a service doesn't move the proxy"
+echo "==> [3/4] Adding a service doesn't move -- or even restart -- the proxy"
 docker run --rm -v wanfw_wanfw_desired:/desired busybox sh -c "mkdir -p /desired/services && cat > /desired/services/echo.json <<EOF
 {
   \"schemaVersion\": 1,
@@ -133,6 +134,17 @@ if [ -n "$IP_AFTER" ] && [ "$IP_AFTER" = "$DOCKER_IP" ] && [ "$MAC_AFTER" = "$MA
   pass "proxy still at $IP_AFTER with MAC $MAC_AFTER after adding a service"
 else
   fail "proxy moved: $DOCKER_IP/$MAC_BEFORE -> $IP_AFTER/$MAC_AFTER"
+fi
+PROXY_ID_AFTER=$(docker inspect -f '{{.Id}}' wanfw-proxy 2>/dev/null || echo "")
+if [ -n "$PROXY_ID_AFTER" ] && [ "$PROXY_ID_AFTER" = "$PROXY_ID_BEFORE" ]; then
+  pass "the proxy container was not recreated (it joined the new service's network in place)"
+else
+  fail "the proxy container was recreated when a service was added ($PROXY_ID_BEFORE -> $PROXY_ID_AFTER)"
+fi
+if docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' wanfw-proxy | grep -q wanfw_svc_echo; then
+  pass "the proxy is attached to wanfw_svc_echo"
+else
+  fail "the proxy isn't attached to the new service's network"
 fi
 
 echo "==> [4/4] An orchestrator restart doesn't move the proxy either"

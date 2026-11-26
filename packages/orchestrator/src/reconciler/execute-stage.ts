@@ -6,8 +6,11 @@ import type { NamedStage, ReconcileRunContext, StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
 import type { GatedService } from "./gate-stage.js";
 import type { DockerClient } from "../execute/docker-client.js";
-import { ensureNetwork, ensureVolume, ensureContainer, ensureExposureNetwork, connect, type StepResult } from "../execute/ensure.js";
-import { writeProxyConfigAndReload } from "../execute/proxy.js";
+import { ensureNetwork, ensureVolume, ensureContainer, ensureExposureNetwork, connect, disconnect, type StepResult } from "../execute/ensure.js";
+import { applyProxyConfig, type AppliedProxyConfig } from "../execute/proxy.js";
+
+/** StateStore meta key remembering the last successfully applied proxy config (hash + container id). */
+const LAST_APPLIED_PROXY_CONFIG_KEY = "proxy.lastAppliedConfig";
 import {
   buildProxyContainerSpec,
   proxyNetworksFrom,
@@ -111,15 +114,12 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
       }
 
       // Core-emitted proxy (§8.4, ADR-9): ensure the exposure network and the
-      // managed wanfw-proxy container itself exist, dual-homed onto the
-      // exposure network plus every wanfw_svc_<id> network, before ever
-      // attempting a config write/reload against it.
+      // managed wanfw-proxy container itself exist, then attach it to every
+      // service network that actually exists, before ever attempting a
+      // config write/reload against it.
       if (planGraph.networkPlan) {
         const networkPlan = planGraph.networkPlan as NetworkPlanLike;
-        const { exposureNetwork, serviceNetworks, hostPorts } = proxyNetworksFrom(
-          networkPlan,
-          Object.keys(planGraph.servicePlans),
-        );
+        const { exposureNetwork, hostPorts } = proxyNetworksFrom(networkPlan, []);
         if (exposureNetwork) {
           try {
             const lanSubnet = (desiredState.framework.spec.network as { macvlan?: { subnet?: string } } | undefined)?.macvlan?.subnet;
@@ -134,13 +134,13 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
             );
             journal(exposureNetResult.step, {}, exposureNetResult);
 
-            const proxySpec = buildProxyContainerSpec(
-              exposureNetwork,
-              serviceNetworks,
-              hostPorts,
-              deps.certsVolumeName,
-              deps.proxycfgVolumeName,
-            );
+            // The proxy's own spec names ONLY the exposure network: service
+            // networks are attached/detached below instead of being part of
+            // its confighash. They used to be in the spec, so adding or
+            // removing any service recreated the proxy -- dropping every
+            // service's traffic for the restart, and (before pinning) giving
+            // it a fresh address each time.
+            const proxySpec = buildProxyContainerSpec(exposureNetwork, [], hostPorts, deps.certsVolumeName, deps.proxycfgVolumeName);
             const proxyResult = await ensureContainer(
               deps.docker,
               PROXY_CONTAINER_NAME,
@@ -150,9 +150,25 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
             );
             journal(proxyResult.step, {}, proxyResult);
 
-            for (const networkName of proxySpec.networks ?? []) {
+            // Join only service networks that EXIST: a service parked
+            // pending approval never had its network created, and naming it
+            // here used to fail the connect, abort EXECUTE, and leave every
+            // service sorted after it unreachable until the approval landed.
+            const wanted = new Set(
+              (await deps.docker.listManagedNetworks())
+                .filter((n) => n.name.startsWith("wanfw_svc_") && n.labels["wanfw.service"] && desiredState.services.has(n.labels["wanfw.service"]))
+                .map((n) => n.name),
+            );
+            for (const networkName of [...wanted].sort()) {
               const connectResult = await connect(deps.docker, PROXY_CONTAINER_NAME, networkName);
               journal(connectResult.step, { networkName }, connectResult);
+            }
+            const proxy = await deps.docker.findManagedContainerByName(PROXY_CONTAINER_NAME);
+            for (const networkName of proxy?.networks ?? []) {
+              if (networkName.startsWith("wanfw_svc_") && !wanted.has(networkName)) {
+                const result = await disconnect(deps.docker, PROXY_CONTAINER_NAME, networkName);
+                journal(result.step, { networkName }, result);
+              }
             }
           } catch (err) {
             const message = (err as Error).message;
@@ -166,14 +182,23 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
         const rendered = planGraph.proxyRender as { filename?: string; content?: string; reloadCmd?: string[] };
         if (rendered.filename && rendered.content && rendered.reloadCmd) {
           try {
-            const result = await writeProxyConfigAndReload(
-              deps.docker,
-              deps.proxycfgDir,
+            const result = await applyProxyConfig(
+              {
+                docker: deps.docker,
+                proxycfgDir: deps.proxycfgDir,
+                lastApplied: {
+                  get: () => {
+                    const raw = deps.store.getMeta(LAST_APPLIED_PROXY_CONFIG_KEY);
+                    return raw ? (JSON.parse(raw) as AppliedProxyConfig) : undefined;
+                  },
+                  set: (value) => deps.store.setMeta(LAST_APPLIED_PROXY_CONFIG_KEY, JSON.stringify(value)),
+                },
+              },
               rendered.filename,
               rendered.content,
               rendered.reloadCmd,
             );
-            journal("proxy.reload", { filename: rendered.filename }, { step: "proxy.reload", changed: true, detail: result.output });
+            journal("proxy.reload", { filename: rendered.filename }, { step: "proxy.reload", changed: result.changed, detail: result.detail });
           } catch (err) {
             const message = (err as Error).message;
             journal("proxy.reload", { filename: rendered.filename }, { error: message });

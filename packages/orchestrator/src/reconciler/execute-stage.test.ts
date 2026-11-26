@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { StateStore } from "../state-store/store.js";
 import { FakeDockerClient } from "../execute/fake-docker-client.js";
 import { buildExecuteStage } from "./execute-stage.js";
+import { buildObserveStage } from "./observe-stage.js";
 import type { GatedService } from "./gate-stage.js";
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
 import type { PlanGraph } from "./plan-stage.js";
@@ -17,6 +18,16 @@ function frameworkDoc(): LoadedDocument {
     spec: { domain: "example.tld", deploymentMode: "subdomain", acmeEmail: "ops@example.tld", roles: {} },
     schemaVersion: 1,
     sourcePath: "framework.json",
+  };
+}
+
+function serviceDoc(id: string): LoadedDocument {
+  return {
+    kind: "Service",
+    id,
+    spec: { deploy: { plugin: "deploy-docker", image: "x" }, expose: { hostname: `${id}.example.tld`, backendPort: 80 } },
+    schemaVersion: 1,
+    sourcePath: `services/${id}.json`,
   };
 }
 
@@ -175,7 +186,12 @@ describe("EXECUTE stage (T3.8)", () => {
     const proxycfgDir = await mkdtemp(join(tmpdir(), "wanfw-proxycfg-"));
     dirs.push(proxycfgDir);
     const docker = new FakeDockerClient();
-    const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
+    const desiredState: DesiredState = {
+      framework: frameworkDoc(),
+      services: new Map([["jellyfin", serviceDoc("jellyfin")]]),
+      pluginConfigs: new Map(),
+      errors: [],
+    };
     const planGraph: PlanGraph = {
       networkPlan: {
         attachment: { network: "wanfw_exposure" },
@@ -215,5 +231,105 @@ describe("EXECUTE stage (T3.8)", () => {
     expect(docker.execCalls).toEqual([{ containerName: "wanfw-proxy", cmd: ["caddy", "reload"] }]);
     const written = await readFile(join(proxycfgDir, "Caddyfile"), "utf8");
     expect(written).toContain("kavita.example.tld");
+  });
+
+  describe("proxy networking: stable proxy, only real networks", () => {
+    const bridgePlan = {
+      resources: [{ name: "wanfw_exposure", driver: "bridge" }],
+      attachment: { network: "wanfw_exposure" },
+      endpoint: { kind: "host-ports" as const, ports: [{ containerPort: 443, hostPort: 443 }] },
+    };
+
+    function stateWith(ids: string[]): DesiredState {
+      return { framework: frameworkDoc(), services: new Map(ids.map((id) => [id, serviceDoc(id)])), pluginConfigs: new Map(), errors: [] };
+    }
+
+    function planFor(ids: string[]): PlanGraph {
+      return {
+        networkPlan: bridgePlan,
+        servicePlans: Object.fromEntries(ids.map((id) => [id, { image: `${id}:latest` }])),
+        routes: [],
+        certRequirements: { mode: "internal-ca", names: [] },
+      };
+    }
+
+    function gate(entries: Record<string, boolean>): Map<string, GatedService> {
+      return new Map(
+        Object.entries(entries).map(([serviceId, approved]) => [
+          serviceId,
+          { serviceId, tier: "powerful", projectionHash: `h-${serviceId}`, humanRendering: "", approved, banners: [] },
+        ]),
+      );
+    }
+
+    it("regression: a service parked pending approval doesn't break the proxy for every other service", async () => {
+      const store = await makeStore();
+      const proxycfgDir = await mkdtemp(join(tmpdir(), "wanfw-proxycfg-"));
+      dirs.push(proxycfgDir);
+      const docker = new FakeDockerClient();
+      const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "c", proxycfgVolumeName: "p" });
+
+      // "aaa" sorts before "jellyfin" and is parked: its network never gets created.
+      const result = await stage.run({
+        desiredState: stateWith(["aaa", "jellyfin"]),
+        planGraph: planFor(["aaa", "jellyfin"]),
+        gateSnapshot: gate({ aaa: false }),
+      } as unknown as ReconcileRunContext);
+
+      expect(result).toEqual({ ok: true });
+      expect(docker.networks.has("wanfw_svc_aaa")).toBe(false);
+      expect(docker.containers.get("wanfw-proxy")!.networks.sort()).toEqual(["wanfw_exposure", "wanfw_svc_jellyfin"]);
+    });
+
+    it("adding a service attaches the proxy to its network without recreating the proxy", async () => {
+      const store = await makeStore();
+      const proxycfgDir = await mkdtemp(join(tmpdir(), "wanfw-proxycfg-"));
+      dirs.push(proxycfgDir);
+      const docker = new FakeDockerClient();
+      const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "c", proxycfgVolumeName: "p" });
+
+      await stage.run({ desiredState: stateWith(["jellyfin"]), planGraph: planFor(["jellyfin"]) } as unknown as ReconcileRunContext);
+      const proxyIdBefore = docker.containers.get("wanfw-proxy")!.id;
+      await stage.run({ desiredState: stateWith(["jellyfin", "kavita"]), planGraph: planFor(["jellyfin", "kavita"]) } as unknown as ReconcileRunContext);
+
+      const proxy = docker.containers.get("wanfw-proxy")!;
+      expect(proxy.id).toBe(proxyIdBefore);
+      expect(proxy.networks.sort()).toEqual(["wanfw_exposure", "wanfw_svc_jellyfin", "wanfw_svc_kavita"]);
+    });
+
+    it("removing a service detaches the proxy, and OBSERVE can then GC the service's network", async () => {
+      const store = await makeStore();
+      const proxycfgDir = await mkdtemp(join(tmpdir(), "wanfw-proxycfg-"));
+      const statusDir = await mkdtemp(join(tmpdir(), "wanfw-status-"));
+      dirs.push(proxycfgDir, statusDir);
+      const docker = new FakeDockerClient();
+      const execute = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "c", proxycfgVolumeName: "p" });
+      const observe = buildObserveStage({ store, docker, statusDir });
+
+      await execute.run({ desiredState: stateWith(["jellyfin", "kavita"]), planGraph: planFor(["jellyfin", "kavita"]) } as unknown as ReconcileRunContext);
+      const proxyId = docker.containers.get("wanfw-proxy")!.id;
+
+      const ctx = { desiredState: stateWith(["jellyfin"]), planGraph: planFor(["jellyfin"]) } as unknown as ReconcileRunContext;
+      expect(await execute.run(ctx)).toEqual({ ok: true });
+      expect(docker.containers.get("wanfw-proxy")!.networks).not.toContain("wanfw_svc_kavita");
+      expect(await observe.run(ctx)).toEqual({ ok: true });
+      expect(docker.networks.has("wanfw_svc_kavita")).toBe(false);
+      expect(docker.containers.get("wanfw-proxy")!.id).toBe(proxyId);
+    });
+
+    it("OBSERVE's GC detaches a proxy that's still attached before removing the network (Docker refuses otherwise)", async () => {
+      const store = await makeStore();
+      const proxycfgDir = await mkdtemp(join(tmpdir(), "wanfw-proxycfg-"));
+      const statusDir = await mkdtemp(join(tmpdir(), "wanfw-status-"));
+      dirs.push(proxycfgDir, statusDir);
+      const docker = new FakeDockerClient();
+      const execute = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "c", proxycfgVolumeName: "p" });
+      await execute.run({ desiredState: stateWith(["kavita"]), planGraph: planFor(["kavita"]) } as unknown as ReconcileRunContext);
+
+      // The service disappears and OBSERVE runs before any EXECUTE gets to detach the proxy.
+      const observe = buildObserveStage({ store, docker, statusDir });
+      expect(await observe.run({ desiredState: stateWith([]) } as unknown as ReconcileRunContext)).toEqual({ ok: true });
+      expect(docker.networks.has("wanfw_svc_kavita")).toBe(false);
+    });
   });
 });

@@ -106,6 +106,18 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
       const networks = await deps.docker.listManagedNetworks();
       const orphanNetworks = networks.filter((n) => n.labels["wanfw.service"] && !desiredServiceIds.has(n.labels["wanfw.service"]!));
       for (const n of orphanNetworks) {
+        // The proxy is attached to every service network and (no longer
+        // being recreated on every service change) is still attached to
+        // this one; Docker refuses to remove a network with endpoints, so
+        // detach managed containers first.
+        const inspected = await deps.docker.inspectNetwork(n.name);
+        for (const containerName of inspected?.containers ?? []) {
+          const attached = await deps.docker.findManagedContainerByName(containerName);
+          if (attached) {
+            await deps.docker.disconnectNetwork(attached.id, n.name);
+            journal(`gc:disconnect:${containerName}->${n.name}`, { name: n.name, container: containerName }, { disconnected: true });
+          }
+        }
         await deps.docker.removeNetwork(n.id);
         journal(`gc:network:${n.name}`, { name: n.name }, { removed: true });
       }

@@ -41,6 +41,8 @@ export class FakeDockerClient implements DockerClient {
   createdContainers: CreateContainerOptions[] = [];
   execCalls: Array<{ containerName: string; cmd: string[] }> = [];
   execResult: { exitCode: number; output: string } = { exitCode: 0, output: "ok" };
+  /** When set, decides each exec's result (e.g. fail only `caddy validate`); otherwise every exec returns `execResult`. */
+  execHandler?: (containerName: string, cmd: string[]) => { exitCode: number; output: string };
   logsCalls: Array<{ id: string; tail: number }> = [];
   logsResult = "";
   statsCalls: string[] = [];
@@ -126,7 +128,7 @@ export class FakeDockerClient implements DockerClient {
 
   async exec(containerName: string, cmd: string[]) {
     this.execCalls.push({ containerName, cmd });
-    return this.execResult;
+    return this.execHandler ? this.execHandler(containerName, cmd) : this.execResult;
   }
 
   async containerLogs(id: string, tail: number) {
