@@ -9,10 +9,44 @@ export interface InitDeps {
   stderr: (line: string) => void;
   /** Prompts the operator and returns their answer. Real implementation is readline-backed (no TTY over `docker exec -i`, so input is never masked -- documented to the operator, not silently pretended otherwise). */
   prompt: (question: string) => Promise<string>;
+  /** Prompt for a secret (not echoed on a real terminal); defaults to `prompt`. */
+  promptSecret?: (question: string) => Promise<string>;
   /** Where to write the one-time setup token (docs/t5.3-decisions.md) -- defaults to the same path the orchestrator itself uses for wanfw_status, since `wanfwctl init` runs inside the orchestrator container. */
   statusDir?: string;
   /** Injectable for tests; defaults to the real 5s-polling wait used against a live orchestrator. */
   sleep?: (ms: number) => Promise<void>;
+  /** This host's network as the `wanfwctl` host wrapper detected it (the orchestrator container has no network of its own to look at). Used only as defaults. */
+  hostNetwork?: HostNetwork;
+}
+
+export interface HostNetwork {
+  iface?: string;
+  gateway?: string;
+  /** The LAN's CIDR, e.g. 192.168.1.0/24. */
+  subnet?: string;
+  lanIp?: string;
+}
+
+/** Reads what the host wrapper passed in (deploy/wanfwctl -> docker exec -e WANFW_HOST_*). */
+export function hostNetworkFromEnv(env: NodeJS.ProcessEnv = process.env): HostNetwork {
+  return {
+    ...(env.WANFW_HOST_IFACE ? { iface: env.WANFW_HOST_IFACE } : {}),
+    ...(env.WANFW_HOST_GATEWAY ? { gateway: env.WANFW_HOST_GATEWAY } : {}),
+    ...(env.WANFW_HOST_SUBNET ? { subnet: env.WANFW_HOST_SUBNET } : {}),
+    ...(env.WANFW_HOST_LAN_IP ? { lanIp: env.WANFW_HOST_LAN_IP } : {}),
+  };
+}
+
+function ipToInt(ip: string): number {
+  return ip.split(".").reduce((acc, octet) => (acc << 8) + Number(octet), 0) >>> 0;
+}
+
+function cidrContains(cidr: string, ip: string): boolean {
+  const [base, bitsText] = cidr.split("/");
+  const bits = Number(bitsText);
+  if (!base || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return (ipToInt(base) & mask) === (ipToInt(ip) & mask);
 }
 
 /**
@@ -79,7 +113,7 @@ async function requireOrKeepSecret(deps: InitDeps, question: string, draftValue:
   const canKeep = draftValue !== undefined || alreadySet;
   const hint = canKeep ? " (Enter to keep current)" : "";
   for (;;) {
-    const answer = (await deps.prompt(`${question}${hint}: `)).trim();
+    const answer = (await (deps.promptSecret ?? deps.prompt)(`${question}${hint}: `)).trim();
     if (answer) return answer;
     if (canKeep) return draftValue;
     deps.stdout("  (required)");
@@ -150,11 +184,15 @@ interface NetworkResult {
 }
 
 async function collectNetwork(deps: InitDeps, draft: NetworkDraft): Promise<NetworkResult> {
+  const host = deps.hostNetwork ?? {};
   deps.stdout("\nNetwork provider: bridge (default, publishes 443/80 on the host) or macvlan (dedicated LAN IP).");
   deps.stdout("  See docs/operator-guide.md §5 for the full macvlan networking explanation.");
+  if (host.iface || host.subnet) {
+    deps.stdout(`  Detected on this host: interface ${host.iface ?? "?"}, LAN ${host.subnet ?? "?"}, gateway ${host.gateway ?? "?"}, this host at ${host.lanIp ?? "?"}.`);
+  }
   const useMacvlan = await askYesNo(deps, "Use macvlan?", draft.useMacvlan);
   if (!useMacvlan) {
-    return { networkProvider: "network-bridge", network: { lanInterface: "eth0" }, draft: { useMacvlan: false } };
+    return { networkProvider: "network-bridge", network: { lanInterface: host.iface ?? "eth0" }, draft: { useMacvlan: false } };
   }
 
   deps.stdout(
@@ -171,7 +209,7 @@ async function collectNetwork(deps: InitDeps, draft: NetworkDraft): Promise<Netw
       "    Base interface (e.g. eth0 -- check with `ip route` on the host)",
       INTERFACE_NAME_PATTERN,
       "an interface name looks like 'eth0' or 'enp3s0' (letters/digits/hyphens, starting with a letter)",
-      draft.baseInterface,
+      draft.baseInterface ?? host.iface,
     );
     vlanId = await requireMatchingAnswer(deps, "    VLAN ID (e.g. 50)", VLAN_ID_PATTERN, "a VLAN ID is 1-4 digits, e.g. 50", draft.vlanId);
     parent = `${baseInterface}.${vlanId}`;
@@ -182,7 +220,7 @@ async function collectNetwork(deps: InitDeps, draft: NetworkDraft): Promise<Netw
       "  Host LAN interface (e.g. eth0 -- check with `ip route` on the host)",
       INTERFACE_NAME_PATTERN,
       "an interface name looks like 'eth0' or 'enp3s0' (letters/digits/hyphens, starting with a letter)",
-      draft.parent,
+      draft.parent ?? host.iface,
     );
   }
   const reservedCidr = await requireMatchingAnswer(
@@ -197,12 +235,15 @@ async function collectNetwork(deps: InitDeps, draft: NetworkDraft): Promise<Netw
     "  LAN gateway IP (e.g. 192.168.1.1)",
     IPV4_PATTERN,
     "an IPv4 address looks like '192.168.1.1'",
-    draft.gateway,
+    draft.gateway ?? host.gateway,
   );
+  // The real LAN size (not every LAN is a /24): taken from the host when the
+  // gateway is on that LAN, so the macvlan network spans the right subnet.
+  const subnet = host.subnet && cidrContains(host.subnet, gateway) ? host.subnet : undefined;
 
   return {
     networkProvider: "network-macvlan",
-    network: { lanInterface: parent, macvlan: { parent, reservedCidr, gateway } },
+    network: { lanInterface: parent, macvlan: { parent, reservedCidr, gateway, ...(subnet ? { subnet } : {}) } },
     draft: { useMacvlan: true, vlanSegmented, baseInterface, vlanId, parent: vlanSegmented ? undefined : parent, reservedCidr, gateway },
   };
 }
@@ -462,7 +503,7 @@ export async function runInit(deps: InitDeps): Promise<number> {
   deps.stdout("\n--- Next steps ---");
   deps.stdout(`1. ${dnsInstruction}`);
   deps.stdout(`2. ${forwardInstruction}`);
-  deps.stdout(`3. Open http://<this-host-LAN-IP>:8443/setup and enter setup token: ${token}`);
+  deps.stdout(`3. Open http://${deps.hostNetwork?.lanIp ?? "<this-host-LAN-IP>"}:8443/setup and enter setup token: ${token}`);
   deps.stdout("   (valid for 24h; re-run `wanfwctl init` to issue a new one)");
 
   return 0;

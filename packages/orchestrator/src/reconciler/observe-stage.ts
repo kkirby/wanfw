@@ -229,8 +229,10 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
               ...(renewal?.nextAttemptAt ? { nextAttemptAt: renewal.nextAttemptAt } : {}),
             }
           : undefined;
+        // Only a RUNNING service's missing cert is its problem; for one that's
+        // waiting for approval or failing, the cert is a consequence, not the cause.
         const certProblem: StageError | undefined =
-          cert?.source === "internal"
+          phase === "live" && cert?.source === "internal"
             ? { stage: "certs", message: `no trusted certificate yet${cert.renewalError ? ` -- issuing ${cert.preferred} failed: ${cert.renewalError}` : ""}` }
             : undefined;
         const lastError =

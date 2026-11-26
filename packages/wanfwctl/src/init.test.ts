@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server } from "node:http";
 import { listenOnUnixSocket, JsonUdsRouter } from "@wanfw/orchestrator";
-import { runInit, PRODUCTION_BUILTIN_IDS } from "./init.js";
+import { hostNetworkFromEnv, runInit, PRODUCTION_BUILTIN_IDS } from "./init.js";
 
 // A hand-rolled fake admin socket, not the real orchestrator's router --
 // this test is about the wizard's own call sequence and prompt-driven
@@ -477,5 +477,37 @@ describe("runInit (T5.3 wizard)", () => {
     expect(text).toMatch(/Certificates: one wildcard \(\*\.example\.tld\)/);
     const spec = (calls.find((c) => c.path === "/framework")!.body as { spec: { certs?: { mode?: string } } }).spec;
     expect(spec.certs).toEqual({ mode: "wildcard" });
+  });
+
+  it("uses the host-detected interface/gateway as defaults, records the real LAN subnet, and prints the real setup URL", async () => {
+    const { socketPath, statusDir, calls } = await bootFakeAdmin();
+    const out = captureOutput();
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "u", "un", "k", "y", "n", "", "10.0.8.240/29", ""]);
+    const code = await runInit({
+      adminSocketPath: socketPath,
+      stdout: out.stdout,
+      stderr: out.stderr,
+      prompt,
+      statusDir,
+      sleep: async () => {},
+      hostNetwork: { iface: "enp3s0", gateway: "10.0.0.1", subnet: "10.0.0.0/20", lanIp: "10.0.3.7" },
+    });
+    expect(code).toBe(0);
+    const spec = (calls.find((c) => c.path === "/framework")!.body as { spec: { network: unknown } }).spec;
+    expect(spec.network).toEqual({
+      lanInterface: "enp3s0",
+      macvlan: { parent: "enp3s0", reservedCidr: "10.0.8.240/29", gateway: "10.0.0.1", subnet: "10.0.0.0/20" },
+    });
+    expect(out.lines.join("\n")).toMatch(/Open http:\/\/10\.0\.3\.7:8443\/setup/);
+  });
+
+  it("hostNetworkFromEnv reads what the host wrapper passed in", () => {
+    expect(hostNetworkFromEnv({ WANFW_HOST_IFACE: "eth0", WANFW_HOST_SUBNET: "192.168.1.0/24", WANFW_HOST_GATEWAY: "192.168.1.1", WANFW_HOST_LAN_IP: "192.168.1.10" })).toEqual({
+      iface: "eth0",
+      subnet: "192.168.1.0/24",
+      gateway: "192.168.1.1",
+      lanIp: "192.168.1.10",
+    });
+    expect(hostNetworkFromEnv({})).toEqual({});
   });
 });

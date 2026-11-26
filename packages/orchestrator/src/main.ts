@@ -282,6 +282,7 @@ const adminServer: Server = listenOnUnixSocket(
     probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
     builtinsDir: paths.builtinsDir,
     onCertRenewRequested: () => void renewalJob.kick("cert-renew", { bypassSpacing: true }),
+    onReconcileRequested: () => void reconcileEngine.trigger("wanfwctl"),
   }),
   paths.adminSocketPath,
   0o600,

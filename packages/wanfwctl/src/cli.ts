@@ -1,9 +1,10 @@
 import { Command } from "commander";
 import { adminRequest, AdminSocketUnreachableError } from "./admin-client.js";
 import { EXIT_CODES } from "./exit-codes.js";
-import { runInit } from "./init.js";
+import { hostNetworkFromEnv, runInit } from "./init.js";
 import { formatStatus, type StatusBody } from "./format-status.js";
 import { formatCertList, type CertListBody } from "./format-certs.js";
+import { formatService, formatServices, type ServiceStatus } from "./format-services.js";
 
 export interface CliDeps {
   adminSocketPath: string;
@@ -40,7 +41,17 @@ function ensureStdinLineListener(): void {
   stdinLineListenerAttached = true;
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk: string) => {
-    stdinLineBuffer += chunk;
+    if (process.stdin.isTTY && process.stdin.isRaw) {
+      // Raw mode (secret entry, echo off): handle editing keys ourselves.
+      for (const ch of chunk) {
+        if (ch === "\u0003") process.exit(130); // Ctrl-C
+        else if (ch === "\u007f" || ch === "\b") stdinLineBuffer = stdinLineBuffer.slice(0, -1);
+        else if (ch === "\r" || ch === "\n") stdinLineBuffer += "\n";
+        else stdinLineBuffer += ch;
+      }
+    } else {
+      stdinLineBuffer += chunk;
+    }
     let idx: number;
     while ((idx = stdinLineBuffer.indexOf("\n")) !== -1) {
       const line = stdinLineBuffer.slice(0, idx).replace(/\r$/, "");
@@ -62,8 +73,24 @@ function nextStdinLine(): Promise<string> {
 async function defaultPrompt(question: string): Promise<string> {
   process.stdout.write(question);
   const line = await nextStdinLine();
-  process.stdout.write(`${line}\n`); // no TTY to echo it for us
+  // Over piped input (`docker exec -i` with no TTY) nothing echoes the
+  // answer, so show it; a real terminal already did.
+  if (!process.stdin.isTTY) process.stdout.write(`${line}\n`);
   return line;
+}
+
+/** Like defaultPrompt, but on a real terminal the answer isn't echoed (API keys, passwords). Piped input behaves as before. */
+async function secretPrompt(question: string): Promise<string> {
+  if (!process.stdin.isTTY) return defaultPrompt(question);
+  process.stdout.write(question);
+  ensureStdinLineListener();
+  process.stdin.setRawMode(true);
+  try {
+    return await nextStdinLine();
+  } finally {
+    process.stdin.setRawMode(false);
+    process.stdout.write("\n");
+  }
 }
 
 async function readAllStdin(): Promise<string> {
@@ -75,6 +102,15 @@ async function readAllStdin(): Promise<string> {
 }
 
 /** T6.1: prints any catastrophic-grant/self-exposure banners on a gated-plan body unmissably, before the rest of the output. */
+interface PendingPlan {
+  serviceId: string;
+  projectionHash: string;
+  humanRendering: string;
+  approved: boolean;
+  banners?: string[];
+  stale?: boolean;
+}
+
 function printBanners(deps: CliDeps, body: unknown): void {
   const banners = (body as { banners?: string[] } | undefined)?.banners ?? [];
   for (const banner of banners) {
@@ -222,7 +258,7 @@ export function buildProgram(deps: CliDeps): Command {
       if (opts.builtinAll) {
         if (!opts.yes) {
           deps.stdout("Re-run with --yes to confirm batch-trusting every built-in plugin.");
-          process.exitCode = EXIT_CODES.ok;
+          process.exitCode = EXIT_CODES.usage;
           return;
         }
         const body = opts.includeTestOnly ? { includeTestOnly: true } : undefined;
@@ -240,7 +276,7 @@ export function buildProgram(deps: CliDeps): Command {
       const [id, sha256] = idAtHash.split("@", 2) as [string, string];
       if (!opts.yes) {
         deps.stdout(`Re-run with --yes to confirm trusting ${id}@${sha256} after reviewing its capability requests.`);
-        process.exitCode = EXIT_CODES.ok;
+        process.exitCode = EXIT_CODES.usage;
         return;
       }
       await withAdminRequest(deps, "POST", "/plugins/trust", { id, sha256 }, (body) => {
@@ -266,7 +302,7 @@ export function buildProgram(deps: CliDeps): Command {
     .action(async (id: string, opts: { yes?: boolean }) => {
       if (!opts.yes) {
         deps.stdout(`Re-run with --yes to confirm untrusting ${id}.`);
-        process.exitCode = EXIT_CODES.ok;
+        process.exitCode = EXIT_CODES.usage;
         return;
       }
       await withAdminRequest(deps, "POST", "/plugins/untrust", { id }, (body) => {
@@ -300,6 +336,106 @@ export function buildProgram(deps: CliDeps): Command {
           deps.stdout(JSON.stringify(body, null, 2));
         },
       );
+    });
+
+  program
+    .command("services")
+    .description("List services: phase, hostname, container, certificate, and what's wrong")
+    .option("--json", "print the raw status documents")
+    .action(async (opts: { json?: boolean }) => {
+      await withAdminRequest(deps, "GET", "/services", undefined, (body) => {
+        const services = (body as { services?: ServiceStatus[] }).services ?? [];
+        deps.stdout(opts.json ? JSON.stringify(services, null, 2) : formatServices(services));
+      });
+    });
+
+  program
+    .command("service")
+    .description("Show one service's details")
+    .command("show <serviceId>")
+    .option("--json", "print the raw status document")
+    .action(async (serviceId: string, opts: { json?: boolean }) => {
+      await withAdminRequest(deps, "GET", `/services/${encodeURIComponent(serviceId)}`, undefined, (body) => {
+        deps.stdout(opts.json ? JSON.stringify(body, null, 2) : formatService(body as ServiceStatus));
+      });
+    });
+
+  program
+    .command("logs <serviceId>")
+    .description("Print a service container's recent logs")
+    .option("--tail <n>", "how many lines", (v) => parseInt(v, 10), 200)
+    .action(async (serviceId: string, opts: { tail: number }) => {
+      const name = serviceId === "proxy" ? "wanfw-proxy" : `wanfw_${serviceId}`;
+      await withAdminRequest(deps, "GET", `/containers/${encodeURIComponent(name)}/logs?tail=${opts.tail}`, undefined, (body) => {
+        deps.stdout((body as { logs?: string }).logs ?? "");
+      });
+    });
+
+  program
+    .command("reconcile")
+    .description("Reconcile now instead of waiting for the next change or the 60s timer")
+    .action(async () => {
+      await withAdminRequest(deps, "POST", "/reconcile", undefined, () => {
+        deps.stdout("Reconcile requested -- `wanfwctl status` shows the result in a few seconds.");
+      });
+    });
+
+  program
+    .command("approve [serviceId]")
+    .description("Review and approve a service that's waiting for host access (bind mounts, devices, host networking, ...)")
+    .option("--yes", "approve without asking (still prints what is being approved)")
+    .action(async (serviceId: string | undefined, opts: { yes?: boolean }) => {
+      const listRes = await adminRequest(deps.adminSocketPath, "GET", "/plans?pending=true", undefined).catch((err: Error) => err);
+      if (listRes instanceof Error) {
+        deps.stderr(`error: orchestrator admin socket unreachable: ${listRes.message}`);
+        process.exitCode = EXIT_CODES.daemonUnreachable;
+        return;
+      }
+      const pending = ((listRes.body as { plans?: PendingPlan[] } | undefined)?.plans ?? []).filter((p) => !p.approved);
+      if (pending.length === 0) {
+        deps.stdout("Nothing is waiting for approval.");
+        return;
+      }
+      let target = serviceId ? pending.find((p) => p.serviceId === serviceId) : pending.length === 1 ? pending[0] : undefined;
+      if (serviceId && !target) {
+        deps.stderr(`error: '${serviceId}' isn't waiting for approval. Waiting: ${pending.map((p) => p.serviceId).join(", ")}`);
+        process.exitCode = EXIT_CODES.usage;
+        return;
+      }
+      if (!target) {
+        deps.stdout("Waiting for approval:");
+        pending.forEach((p, i) => deps.stdout(`  ${i + 1}) ${p.serviceId}`));
+        if (opts.yes) {
+          deps.stderr("error: name the service to approve (wanfwctl approve <service> --yes)");
+          process.exitCode = EXIT_CODES.usage;
+          return;
+        }
+        const answer = (await (deps.prompt ?? defaultPrompt)("Which one? (number or name, Enter to cancel) ")).trim();
+        target = pending.find((p, i) => p.serviceId === answer || String(i + 1) === answer);
+        if (!target) {
+          deps.stdout("Nothing approved.");
+          return;
+        }
+      }
+
+      deps.stdout("");
+      deps.stdout(`Service:      ${target.serviceId}${target.stale ? "  (from an earlier check -- this service is failing right now)" : ""}`);
+      deps.stdout(`It asks for:  ${target.humanRendering}`);
+      deps.stdout("");
+      printBanners(deps, target);
+      if (!opts.yes) {
+        const answer = (await (deps.prompt ?? defaultPrompt)(`Approve exactly this for ${target.serviceId}? [y/N] `)).trim().toLowerCase();
+        if (answer !== "y" && answer !== "yes") {
+          deps.stdout("Nothing approved.");
+          return;
+        }
+      }
+      // Approve by the exact projection hash shown above: if the service's
+      // request changed in the meantime, this approval doesn't cover it.
+      await withAdminRequest(deps, "POST", "/plans/approve", { projectionHash: target.projectionHash }, () => {
+        deps.stdout(`Approved. ${target!.serviceId} will start within a few seconds -- watch it with \`wanfwctl status\`.`);
+        deps.stdout(`(Undo with: wanfwctl plan revoke ${target!.projectionHash})`);
+      });
     });
 
   const plan = program.command("plan").description("Powerful-plan approvals (ADR-4, ADR-6)");
@@ -512,6 +648,8 @@ export function buildProgram(deps: CliDeps): Command {
         stdout: deps.stdout,
         stderr: deps.stderr,
         prompt: deps.prompt ?? defaultPrompt,
+        promptSecret: deps.prompt ?? secretPrompt,
+        hostNetwork: hostNetworkFromEnv(),
       });
     });
 

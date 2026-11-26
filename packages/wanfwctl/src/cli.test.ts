@@ -245,7 +245,7 @@ describe("wanfwctl-inner CLI", () => {
     const { socketPath, trustCallCount } = await bootPluginRouter();
     const out = captureOutput();
     const code = await runCli(["plugin", "trust", "deploy-docker@abc123"], { adminSocketPath: socketPath, ...out });
-    expect(code).toBe(EXIT_CODES.ok);
+    expect(code).toBe(EXIT_CODES.usage); // nothing was trusted -- a script must not read this as success
     expect(trustCallCount()).toBe(0);
     expect(out.lines.join("")).toMatch(/Re-run with --yes/);
   });
@@ -273,7 +273,7 @@ describe("wanfwctl-inner CLI", () => {
     const { socketPath } = await bootPluginRouter();
     const out = captureOutput();
     const code = await runCli(["plugin", "trust", "--builtin-all"], { adminSocketPath: socketPath, ...out });
-    expect(code).toBe(EXIT_CODES.ok);
+    expect(code).toBe(EXIT_CODES.usage); // not done -> not success
     expect(out.lines.join("")).toMatch(/Re-run with --yes/);
   });
 
@@ -797,5 +797,125 @@ describe("wanfwctl-inner CLI", () => {
     const text = out.lines.join("\n");
     expect(text).not.toMatch(/172\.20\.0\.2/);
     expect(text).toMatch(/published on this host's ports: 443, 80/);
+  });
+
+  describe("approve", () => {
+    async function bootPlans(plans: unknown[]) {
+      const router = new JsonUdsRouter();
+      const approvals: unknown[] = [];
+      router.register("GET", "/plans", async () => ({ status: 200, body: { plans } }));
+      router.register("POST", "/plans/approve", async ({ body }) => {
+        approvals.push(body);
+        return { status: 200, body: { approved: true } };
+      });
+      const dir = await mkdtemp(join(tmpdir(), "wanfw-cli-approve-"));
+      dirs.push(dir);
+      const socketPath = join(dir, "admin.sock");
+      servers.push(listenOnUnixSocket(router, socketPath));
+      await new Promise((r) => setTimeout(r, 30));
+      return { socketPath, approvals };
+    }
+    const kavita = { serviceId: "kavita", projectionHash: "h-kavita", humanRendering: "bind mount /srv/books read-only at /books", approved: false, banners: [] };
+    const root = { serviceId: "agent", projectionHash: "h-agent", humanRendering: "bind mount /var/run/docker.sock", approved: false, banners: ["This grant is equivalent to root on the host"] };
+
+    it("shows what the only waiting service asks for, asks to confirm, and approves exactly that plan hash", async () => {
+      const { socketPath, approvals } = await bootPlans([kavita]);
+      const out = captureOutput();
+      const asked: string[] = [];
+      const code = await runCli(["approve"], { adminSocketPath: socketPath, ...out, prompt: async (q) => (asked.push(q), "y") });
+      expect(code).toBe(EXIT_CODES.ok);
+      expect(out.lines.join("\n")).toMatch(/It asks for:\s+bind mount \/srv\/books read-only at \/books/);
+      expect(asked).toEqual(["Approve exactly this for kavita? [y/N] "]);
+      expect(approvals).toEqual([{ projectionHash: "h-kavita" }]);
+    });
+
+    it("prints the root-equivalent banner before asking, and approves nothing unless told yes", async () => {
+      const { socketPath, approvals } = await bootPlans([root]);
+      const out = captureOutput();
+      await runCli(["approve", "agent"], { adminSocketPath: socketPath, ...out, prompt: async () => "" });
+      expect(out.lines.join("\n")).toMatch(/equivalent to root on the host/);
+      expect(out.lines.join("\n")).toMatch(/Nothing approved/);
+      expect(approvals).toEqual([]);
+    });
+
+    it("asks which one when several are waiting; --yes requires naming one", async () => {
+      const { socketPath, approvals } = await bootPlans([kavita, root]);
+      const out = captureOutput();
+      await runCli(["approve"], { adminSocketPath: socketPath, ...out, prompt: async (q) => (q.startsWith("Which") ? "1" : "y") });
+      expect(approvals).toEqual([{ projectionHash: "h-kavita" }]);
+
+      const out2 = captureOutput();
+      const code = await runCli(["approve", "--yes"], { adminSocketPath: socketPath, ...out2 });
+      expect(code).toBe(EXIT_CODES.usage);
+    });
+
+    it("says so when nothing is waiting, or the named service isn't", async () => {
+      const { socketPath } = await bootPlans([kavita]);
+      const out = captureOutput();
+      expect(await runCli(["approve", "plex"], { adminSocketPath: socketPath, ...out })).toBe(EXIT_CODES.usage);
+      const empty = await bootPlans([]);
+      const out2 = captureOutput();
+      await runCli(["approve"], { adminSocketPath: empty.socketPath, ...out2 });
+      expect(out2.lines.join("")).toMatch(/Nothing is waiting/);
+    });
+  });
+
+  describe("services / service show / logs / reconcile", () => {
+    async function boot() {
+      const router = new JsonUdsRouter();
+      const calls: string[] = [];
+      const kavita = {
+        serviceId: "kavita",
+        phase: "error",
+        endpoints: ["kavita.example.tld"],
+        containerName: "wanfw_kavita",
+        container: { name: "wanfw_kavita", state: "exited", restartCount: 0, exitCode: 1, image: "jvmilazz0/kavita:latest" },
+        cert: { source: "preferred", name: "svc-kavita", notAfter: "2027-01-01T00:00:00Z" },
+        lastError: { stage: "container", message: "container exited with code 1" },
+      };
+      router.register("GET", "/services", async () => ({ status: 200, body: { services: [kavita] } }));
+      router.register("GET", "/services/:id", async ({ params }) => (params.id === "kavita" ? { status: 200, body: kavita } : { status: 404, body: { error: "not_found", message: "nope" } }));
+      router.register("GET", "/containers/:name/logs", async ({ params, req }) => (calls.push(`${params.name} ${req.url}`), { status: 200, body: { logs: "line 1\nline 2" } }));
+      router.register("POST", "/reconcile", async () => (calls.push("reconcile"), { status: 200, body: { requested: true } }));
+      const dir = await mkdtemp(join(tmpdir(), "wanfw-cli-svc-"));
+      dirs.push(dir);
+      const socketPath = join(dir, "admin.sock");
+      servers.push(listenOnUnixSocket(router, socketPath));
+      await new Promise((r) => setTimeout(r, 30));
+      return { socketPath, calls };
+    }
+
+    it("services: a table with what's wrong", async () => {
+      const { socketPath } = await boot();
+      const out = captureOutput();
+      await runCli(["services"], { adminSocketPath: socketPath, ...out });
+      const lines = out.lines.join("\n").split("\n");
+      expect(lines[0]).toMatch(/^SERVICE\s+PHASE\s+HOSTNAME\s+CONTAINER\s+CERT\s+PROBLEM$/);
+      expect(lines[1]).toMatch(/^kavita\s+error\s+kavita\.example\.tld\s+exited\s+svc-kavita\s+container exited with code 1$/);
+    });
+
+    it("service show: details, including the exit code and the logs command", async () => {
+      const { socketPath } = await boot();
+      const out = captureOutput();
+      expect(await runCli(["service", "show", "kavita"], { adminSocketPath: socketPath, ...out })).toBe(EXIT_CODES.ok);
+      const text = out.lines.join("\n");
+      expect(text).toMatch(/container:\s+wanfw_kavita \(exited, exit 1\)/);
+      expect(text).toMatch(/wanfwctl logs kavita/);
+    });
+
+    it("logs: fetches the service container's logs (and `logs proxy` the proxy's)", async () => {
+      const { socketPath, calls } = await boot();
+      const out = captureOutput();
+      await runCli(["logs", "kavita", "--tail", "50"], { adminSocketPath: socketPath, ...out });
+      await runCli(["logs", "proxy"], { adminSocketPath: socketPath, ...captureOutput() });
+      expect(out.lines.join("\n")).toBe("line 1\nline 2");
+      expect(calls).toEqual(["wanfw_kavita /containers/wanfw_kavita/logs?tail=50", "wanfw-proxy /containers/wanfw-proxy/logs?tail=200"]);
+    });
+
+    it("reconcile: asks the orchestrator to reconcile now", async () => {
+      const { socketPath, calls } = await boot();
+      await runCli(["reconcile"], { adminSocketPath: socketPath, ...captureOutput() });
+      expect(calls).toEqual(["reconcile"]);
+    });
   });
 });

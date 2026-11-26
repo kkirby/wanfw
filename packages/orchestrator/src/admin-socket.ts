@@ -1,3 +1,5 @@
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { JsonUdsRouter } from "./uds-server.js";
 import type { HeartbeatState } from "./heartbeat.js";
 import { SigningKeyManager } from "./signing-key.js";
@@ -54,6 +56,8 @@ export interface AdminSocketDeps {
   onCertChange?: () => void;
   /** Triggers a reconcile after the framework doc changes (T5.3, docs/t5.3-decisions.md) -- same pattern as onApprovalChange/onCertChange. */
   onFrameworkChange?: () => void;
+  /** `wanfwctl reconcile`: run a reconcile now instead of waiting for the next trigger. */
+  onReconcileRequested?: () => void;
   /** T5.4 `wanfwctl doctor` deps -- optional so every pre-T5.4 caller/test keeps compiling unchanged; GET /doctor degrades each affected check to `skip` rather than erroring when omitted. */
   docker?: DockerClient;
   dockerSocketPath?: string;
@@ -461,6 +465,44 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
     } catch (err) {
       return { status: 400, body: { error: "rollback-failed", message: (err as Error).message } };
     }
+  });
+
+  // -- read-only service views for wanfwctl (services / service show / logs) --
+  router.register("GET", "/services", async () => {
+    const dir = join(deps.statusDir, "services");
+    const files = await readdir(dir).catch(() => [] as string[]);
+    const services = [];
+    for (const f of files.filter((name) => name.endsWith(".json")).sort()) {
+      try {
+        services.push(JSON.parse(await readFile(join(dir, f), "utf8")));
+      } catch {
+        // a half-written doc is skipped; the next OBSERVE rewrites it
+      }
+    }
+    return { status: 200, body: { services } };
+  });
+
+  router.register("GET", "/services/:id", async ({ params }) => {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(params.id ?? "")) return { status: 400, body: { error: "usage", message: "invalid service id" } };
+    try {
+      return { status: 200, body: JSON.parse(await readFile(join(deps.statusDir, "services", `${params.id}.json`), "utf8")) };
+    } catch {
+      return { status: 404, body: { error: "not_found", message: `no status for service '${params.id}' (does it exist? has a reconcile run since it was added?)` } };
+    }
+  });
+
+  // Logs of a wanfw-managed container only (findManagedContainerByName never sees anything else).
+  router.register("GET", "/containers/:name/logs", async ({ params, req }) => {
+    if (!deps.docker) return { status: 503, body: { error: "unavailable", message: "no Docker client in this environment" } };
+    const container = await deps.docker.findManagedContainerByName(params.name ?? "");
+    if (!container) return { status: 404, body: { error: "not_found", message: `no wanfw-managed container named '${params.name}'` } };
+    const tail = Math.min(5000, Math.max(1, Number(new URL(req.url ?? "/", "http://unix").searchParams.get("tail")) || 200));
+    return { status: 200, body: { logs: await deps.docker.containerLogs(container.id, tail) } };
+  });
+
+  router.register("POST", "/reconcile", async () => {
+    deps.onReconcileRequested?.();
+    return { status: 200, body: { requested: true } };
   });
 
   // Retry a cert's issuance now: clears its failure backoff and kicks the

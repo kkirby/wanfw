@@ -52,7 +52,11 @@ describe("admin socket: /framework (T5.3, docs/t5.3-decisions.md)", () => {
     await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }).catch(() => {})));
   });
 
-  async function boot(onFrameworkChange?: () => void, connection?: { call: (method: string, params?: unknown) => Promise<unknown> }) {
+  async function boot(
+    onFrameworkChange?: () => void,
+    connection?: { call: (method: string, params?: unknown) => Promise<unknown> },
+    extra: { docker?: FakeDockerClient; onReconcileRequested?: () => void } = {},
+  ) {
     const heartbeat: HeartbeatState = { current: { phase: "pending-init", ts: "x", version: "0.1.0" } };
     const dbDir = await mkdtemp(join(tmpdir(), "wanfw-admin-state-"));
     dirs.push(dbDir);
@@ -93,13 +97,44 @@ describe("admin socket: /framework (T5.3, docs/t5.3-decisions.md)", () => {
       certsDir,
       gateSnapshotHolder: { services: new Map() },
       onFrameworkChange,
+      ...extra,
     });
     const socketPath = join(socketDir, "admin.sock");
     const server = listenOnUnixSocket(router, socketPath, 0o600);
     servers.push(server);
     await new Promise((r) => setTimeout(r, 50));
-    return { socketPath, store, auditLog };
+    return { socketPath, store, auditLog, statusDir };
   }
+
+  it("GET /services and /services/:id serve the status docs; a bad id is rejected, a missing one is 404", async () => {
+    const { socketPath, statusDir } = await boot();
+    await mkdir(join(statusDir, "services"), { recursive: true });
+    await writeFile(join(statusDir, "services", "web.json"), JSON.stringify({ serviceId: "web", phase: "live" }));
+    await writeFile(join(statusDir, "services", "half.json"), "{not json");
+    expect((await requestOverSocket(socketPath, "GET", "/services")).body).toEqual({ services: [{ serviceId: "web", phase: "live" }] });
+    expect((await requestOverSocket(socketPath, "GET", "/services/web")).body).toEqual({ serviceId: "web", phase: "live" });
+    expect((await requestOverSocket(socketPath, "GET", "/services/nope")).status).toBe(404);
+    expect((await requestOverSocket(socketPath, "GET", "/services/..%2Fframework")).status).toBe(400);
+  });
+
+  it("GET /containers/:name/logs only reaches wanfw-managed containers, with a bounded tail", async () => {
+    const docker = new FakeDockerClient();
+    docker.logsResult = "hello";
+    await docker.createContainer({ name: "wanfw_web", image: "nginx", labels: { "wanfw.managed": "true" } } as never);
+    await docker.createContainer({ name: "bystander", image: "x", labels: {} } as never);
+    const { socketPath } = await boot(undefined, undefined, { docker });
+    const ok = await requestOverSocket(socketPath, "GET", "/containers/wanfw_web/logs?tail=99999");
+    expect(ok.body).toEqual({ logs: "hello" });
+    expect(docker.logsCalls.at(-1)?.tail).toBe(5000);
+    expect((await requestOverSocket(socketPath, "GET", "/containers/bystander/logs")).status).toBe(404);
+  });
+
+  it("POST /reconcile asks for a reconcile", async () => {
+    let asked = 0;
+    const { socketPath } = await boot(undefined, undefined, { onReconcileRequested: () => asked++ });
+    expect((await requestOverSocket(socketPath, "POST", "/reconcile")).body).toEqual({ requested: true });
+    expect(asked).toBe(1);
+  });
 
   it("GET /framework returns null before anything has ever been set", async () => {
     const { socketPath } = await boot();

@@ -236,6 +236,25 @@ describe("OBSERVE stage (T3.9)", () => {
   });
 
 
+  it("a service waiting for approval isn't blamed on its missing cert (the cert is a consequence, not the cause)", async () => {
+    const store = await makeStore();
+    const statusDir = await makeStatusDir();
+    const docker = new FakeDockerClient();
+    const services = new Map([["kavita", serviceDoc("kavita")]]);
+    const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
+    const gateSnapshot = new Map([
+      ["kavita", { serviceId: "kavita", tier: "powerful" as const, projectionHash: "h", humanRendering: "x", approved: false, banners: [] }],
+    ]);
+    const stage = buildObserveStage({ store, docker, statusDir });
+    const routeCerts: RouteCert[] = [{ serviceId: "kavita", hostname: "kavita.example.tld", preferred: "svc-kavita", source: "internal" }];
+    await stage.run({ desiredState, gateSnapshot, planGraph: planGraphWith(routeCerts) } as unknown as ReconcileRunContext);
+
+    const doc = JSON.parse(await readFile(join(statusDir, "services", "kavita.json"), "utf8"));
+    expect(doc.phase).toBe("pending-approval");
+    expect(doc.lastError).toBeUndefined();
+  });
+
+
   it("a service served by a fallback cert (e.g. the old combined cert, mid-migration) stays live", async () => {
     const store = await makeStore();
     const statusDir = await makeStatusDir();
