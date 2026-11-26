@@ -5,6 +5,7 @@ import type { Logger } from "../logger.js";
 import { hasGrant, matchNamePrefix, matchZone, type DecodedGrant } from "./scope-matcher.js";
 import { getSecret, putSecret } from "../secrets/store.js";
 import { storeCert } from "../certs/store.js";
+import { assertCertName, CertRejectedError, inspectCertificate } from "../certs/inspect.js";
 import { readManifest } from "../dependency-resolution/resolve.js";
 import type { FrameworkRolesHolder } from "../reconciler/core-stages.js";
 import type { PluginInvoker } from "../reconciler/plan-stage.js";
@@ -184,8 +185,26 @@ export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: un
       if (!hasGrant(grants, "certs.store", () => true)) {
         throw new CapabilityError(`certs.store denied: ${pluginId} has no certs.store grant`);
       }
-      const generation = storeCert(certsDir, name, certPem, keyPem, meta ?? {});
-      log.info("certificate stored", { component: "plugin", pluginId, name, generation });
+      // Validate at the boundary: safe name, parseable cert, key that
+      // actually matches it -- and record the cert's REAL names and expiry.
+      let inspected;
+      try {
+        assertCertName(name);
+        inspected = inspectCertificate(certPem, keyPem);
+      } catch (err) {
+        if (err instanceof CertRejectedError) throw new CapabilityError(`certs.store refused: ${err.message}`);
+        throw err;
+      }
+      const requestedNames = Array.isArray(meta?.names) ? meta!.names : undefined;
+      const generation = storeCert(certsDir, name, certPem, keyPem, {
+        ...(meta ?? {}),
+        names: inspected.names,
+        notBefore: inspected.notBefore,
+        notAfter: inspected.notAfter,
+        issuer: inspected.issuer,
+        ...(requestedNames ? { requestedNames } : {}),
+      });
+      log.info("certificate stored", { component: "plugin", pluginId, name, generation, names: inspected.names, notAfter: inspected.notAfter });
       deps.onCertChange?.();
       return { generation };
     },

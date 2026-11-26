@@ -9,6 +9,13 @@ import type { FrameworkRolesHolder } from "../reconciler/core-stages.js";
 import type { PluginInvoker, PluginInvokeResult } from "../reconciler/plan-stage.js";
 import { currentCertPaths } from "../certs/store.js";
 import { InFlightInvocations } from "../trust/in-flight.js";
+import { readFileSync } from "node:fs";
+import { listCerts } from "../certs/store.js";
+
+const FIXTURES = new URL("../certs/__fixtures__/", import.meta.url);
+const CERT_PEM = readFileSync(new URL("cert.pem", FIXTURES), "utf8");
+const KEY_PEM = readFileSync(new URL("key.pem", FIXTURES), "utf8");
+const OTHER_KEY_PEM = readFileSync(new URL("other-key.pem", FIXTURES), "utf8");
 import type { PluginStatusDoc } from "@wanfw/core-schemas";
 
 describe("buildHostApiDispatcher", () => {
@@ -379,11 +386,28 @@ describe("buildHostApiDispatcher", () => {
         invocationId: "i1",
         pluginId: "cert-letsencrypt-dns01",
         method: "certs.store",
-        args: { name: "wildcard", certPem: "CERT", keyPem: "KEY", meta: { names: ["example.tld"] } },
+        args: { name: "wildcard", certPem: CERT_PEM, keyPem: KEY_PEM, meta: { names: ["example.tld"] } },
       });
 
       expect(res).toEqual({ generation: 1 });
       expect(currentCertPaths(certsDir, "wildcard")).toBeDefined();
+      // the cert's REAL names and expiry are recorded, not the plugin's claim
+      const meta = listCerts(certsDir)[0]!.meta!;
+      expect(meta.names).toEqual(["jellyfin.example.tld", "kavita.example.tld"]);
+      expect(meta.requestedNames).toEqual(["example.tld"]);
+      expect(Date.parse(meta.notAfter as string)).toBeGreaterThan(Date.now());
+    });
+
+    it("refuses a key that doesn't belong to the cert, an unparseable cert, and an unsafe name -- storing nothing", async () => {
+      const { dispatch, store, certsDir } = freshDispatcher();
+      grant(store, "cert-letsencrypt-dns01", "certs.store", {});
+      const call = (args: Record<string, unknown>) =>
+        dispatch({ invocationId: "i1", pluginId: "cert-letsencrypt-dns01", method: "certs.store", args });
+
+      await expect(call({ name: "wildcard", certPem: CERT_PEM, keyPem: OTHER_KEY_PEM })).rejects.toThrow(/does not belong to this certificate/);
+      await expect(call({ name: "wildcard", certPem: "CERT", keyPem: KEY_PEM })).rejects.toThrow(/could not be parsed/);
+      await expect(call({ name: "../../etc", certPem: CERT_PEM, keyPem: KEY_PEM })).rejects.toThrow(/invalid cert name/);
+      expect(listCerts(certsDir)).toEqual([]);
     });
 
     it("denies a plugin with no certs.store grant", async () => {
@@ -428,7 +452,7 @@ describe("buildHostApiDispatcher", () => {
         invocationId: "i1",
         pluginId: "cert-letsencrypt-dns01",
         method: "certs.store",
-        args: { name: "wildcard", certPem: "CERT", keyPem: "KEY" },
+        args: { name: "wildcard", certPem: CERT_PEM, keyPem: KEY_PEM },
       });
 
       expect(changed).toBe(true);
