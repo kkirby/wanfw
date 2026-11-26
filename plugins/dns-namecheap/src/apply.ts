@@ -102,3 +102,26 @@ function assertOnlyTargetChanged(existing: DnsHost[], next: DnsHost[], isTarget:
     );
   }
 }
+
+export interface DnsVerifyOutput {
+  /** The Namecheap domain the records live in (e.g. example.com for home.example.com). */
+  zone: string;
+  records: number;
+  /** A records as full names (`@` -> the zone), so a caller can check e.g. `*.home.example.com`. */
+  aRecords: Array<{ name: string; address: string }>;
+}
+
+/**
+ * `dns.verify`: read-only. Proves the credentials work, this host's IP is on
+ * the Namecheap API allowlist, and the domain is in the account -- the three
+ * things that otherwise only surface minutes into the first cert order.
+ */
+export async function verifyZone(fetchFn: FetchFn, config: NamecheapConfig, domain: string): Promise<DnsVerifyOutput> {
+  const zone = registrableZone(domain);
+  const { hosts } = await getZone(fetchFn, config, zone);
+  return {
+    zone,
+    records: hosts.length,
+    aRecords: hosts.filter((h) => h.type.toUpperCase() === "A").map((h) => ({ name: h.name === "@" ? zone : `${h.name}.${zone}`, address: h.address })),
+  };
+}

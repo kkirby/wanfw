@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import type { StateStore } from "./state-store/store.js";
 import type { DockerClient } from "./execute/docker-client.js";
+import type { FrameworkStatus } from "./heartbeat.js";
 import { EXPOSURE_NETWORK_NAME, PROXY_CONTAINER_NAME, PROXY_IPAM_OWNER, PROXY_IPAM_RANGE } from "./execute/proxy-container.js";
 
 export type DoctorStatus = "pass" | "fail" | "warn" | "info" | "skip";
@@ -25,6 +26,46 @@ export interface DoctorDeps {
   pluginhostBuiltinShas?: () => Promise<Record<string, string>>;
   /** Stored certs with their renewal state, for the `certs` check. */
   listCerts?: () => Array<{ name: string; currentGeneration: number; meta?: { notAfter?: string }; renewal: { consecutiveFailures: number; lastError?: { message: string }; unreferencedSince?: string } }>;
+  /** The orchestrator's current framework status (reconcile freshness, last error). */
+  heartbeat?: FrameworkStatus;
+  /** Whether the pluginhost is connected right now (undefined: unknown in this environment). */
+  pluginhostConnected?: boolean;
+  /** The per-service status docs OBSERVE wrote. */
+  listServiceStatuses?: () => Promise<Array<{ serviceId: string; phase: string; lastError?: { message?: string } }>>;
+  /** Asks the bound DNS provider to prove its credentials (read-only `dns.verify`). */
+  verifyDns?: (pluginId: string, zone: string) => Promise<{ ok: boolean; message: string }>;
+  now?: () => Date;
+}
+
+/** The reconcile loop runs on every change and at least every 60s; much older than that means it's stuck. */
+const RECONCILE_STALE_MS = 5 * 60_000;
+
+export function reconcileCheck(heartbeat: FrameworkStatus | undefined, now: Date): DoctorCheck {
+  if (!heartbeat) return { name: "reconcile", status: "skip", message: "framework status unavailable in this environment" };
+  if (!heartbeat.lastRunAt) return { name: "reconcile", status: "warn", message: "no reconcile has finished since the orchestrator started" };
+  const ageS = Math.round((now.getTime() - Date.parse(heartbeat.lastRunAt)) / 1000);
+  const run = `last reconcile ${ageS}s ago (run #${heartbeat.runCount ?? "?"})`;
+  if (heartbeat.phase === "error") {
+    const err = heartbeat.lastError;
+    return { name: "reconcile", status: "fail", message: `${run} failed: ${err ? `[${err.stage}${err.plugin ? `/${err.plugin}` : ""}] ${err.message}` : "unknown error"}` };
+  }
+  if (ageS * 1000 > RECONCILE_STALE_MS) {
+    return { name: "reconcile", status: "warn", message: `${run} -- it should run at least every minute; is it stuck? Check: docker logs wanfw-orchestrator` };
+  }
+  return { name: "reconcile", status: "pass", message: `${run}, phase ${heartbeat.phase}` };
+}
+
+export function servicesCheck(services: Array<{ serviceId: string; phase: string; lastError?: { message?: string } }>): DoctorCheck {
+  if (services.length === 0) return { name: "services", status: "info", message: "no services yet" };
+  const by = (phase: string) => services.filter((svc) => svc.phase === phase);
+  const describe = (list: typeof services) => list.map((svc) => `${svc.serviceId}${svc.lastError?.message ? ` (${svc.lastError.message})` : ""}`).join("; ");
+  const failing = by("error");
+  if (failing.length > 0) return { name: "services", status: "fail", message: `failing: ${describe(failing)} -- details: wanfwctl service show <id>` };
+  const degraded = by("degraded");
+  const waiting = by("pending-approval");
+  if (degraded.length > 0) return { name: "services", status: "warn", message: `degraded: ${describe(degraded)}` };
+  if (waiting.length > 0) return { name: "services", status: "info", message: `waiting for approval: ${waiting.map((svc) => svc.serviceId).join(", ")} -- run: wanfwctl approve` };
+  return { name: "services", status: "pass", message: `${by("live").length} of ${services.length} service(s) live` };
 }
 
 export function certsCheck(deps: DoctorDeps, framework: { spec?: { certs?: { mode?: string } } }): DoctorCheck {
@@ -119,6 +160,15 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
     checks.push({ name: "docker-socket", status: "fail", message: `Docker socket not found at ${deps.dockerSocketPath}` });
   }
 
+  // 1a. The pluginhost runs every plugin; without it nothing reconciles.
+  if (deps.pluginhostConnected === undefined) {
+    checks.push({ name: "pluginhost", status: "skip", message: "pluginhost connection state unavailable in this environment" });
+  } else if (deps.pluginhostConnected) {
+    checks.push({ name: "pluginhost", status: "pass", message: "pluginhost connected" });
+  } else {
+    checks.push({ name: "pluginhost", status: "fail", message: "the pluginhost isn't connected, so no plugin can run -- check: docker logs wanfw-pluginhost" });
+  }
+
   // 1b. Built-in bundle consistency (independent of init state).
   checks.push(await builtinConsistencyCheck(deps));
 
@@ -129,6 +179,10 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
     return checks; // every check below needs the framework doc's roles/domain
   }
   checks.push({ name: "framework-doc", status: "pass", message: "framework document is set" });
+  checks.push(reconcileCheck(deps.heartbeat, deps.now?.() ?? new Date()));
+  if (deps.listServiceStatuses) {
+    checks.push(servicesCheck(await deps.listServiceStatuses().catch(() => [])));
+  }
 
   const framework = frameworkRaw as {
     spec?: { domain?: string; roles?: Record<string, string>; network?: { macvlan?: { parent?: string } } };
@@ -238,13 +292,17 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
     }
   }
 
-  // 7. DNS provider credentials present (structural, not a live API call --
-  // a real reachability check would need per-provider knowledge this
-  // module deliberately doesn't have).
+  // 7. DNS provider: a live, read-only credential check when the provider
+  // supports `dns.verify` (dns-namecheap does), else just a pointer.
   if (!dnsProvider) {
     checks.push({ name: "dns-provider", status: "skip", message: "no dnsProvider role bound" });
   } else {
-    checks.push({ name: "dns-provider", status: "info", message: `dnsProvider bound to '${dnsProvider}' -- run \`wanfwctl secret list\` to confirm its credentials are set` });
+    const verified = deps.verifyDns && domain ? await deps.verifyDns(dnsProvider, domain).catch((err: Error) => ({ ok: false, message: err.message })) : undefined;
+    if (!verified || /no such task/.test(verified.message)) {
+      checks.push({ name: "dns-provider", status: "info", message: `dnsProvider bound to '${dnsProvider}' -- run \`wanfwctl secret list\` to confirm its credentials are set` });
+    } else {
+      checks.push({ name: "dns-provider", status: verified.ok ? "pass" : "fail", message: `${dnsProvider}: ${verified.message}` });
+    }
   }
 
   return checks;

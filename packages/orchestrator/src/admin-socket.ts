@@ -261,6 +261,23 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
             return result.addresses ?? [];
           }
         : undefined,
+      heartbeat: deps.heartbeat.current,
+      pluginhostConnected: Boolean(connection),
+      listServiceStatuses: async () => {
+        const dir = join(deps.statusDir, "services");
+        const files = (await readdir(dir).catch(() => [] as string[])).filter((f) => f.endsWith(".json"));
+        const docs = await Promise.all(files.map((f) => readFile(join(dir, f), "utf8").then((raw) => JSON.parse(raw)).catch(() => undefined)));
+        return docs.filter(Boolean);
+      },
+      verifyDns: connection
+        ? async (pluginId, zone) => {
+            const invokeDeps = { store, auditLog, pluginConnectionHolder: deps.pluginConnectionHolder, bundlesDir: deps.bundlesDir };
+            const out = await invokeTrustedPlugin(invokeDeps, pluginId, "dns.verify", { zone }, limitsForTask("dns.verify"));
+            if (!out.ok) return { ok: false, message: out.error?.message ?? "dns.verify failed" };
+            const result = out.result as { zone?: string; records?: number };
+            return { ok: true, message: `credentials work; ${result.zone} has ${result.records} DNS records` };
+          }
+        : undefined,
     });
     return { status: 200, body: { checks } };
   });

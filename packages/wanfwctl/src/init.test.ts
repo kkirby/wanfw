@@ -33,6 +33,8 @@ describe("runInit (T5.3 wizard)", () => {
     exposure?: unknown;
     probeMacvlan?: { ok: boolean; reason?: string } | Array<{ ok: boolean; reason?: string }>;
     existingSecretNames?: string[];
+    /** Successive dns.verify outcomes (the last one repeats). */
+    dnsVerify?: Array<{ ok: true; result: unknown } | { ok: false; error: { code: string; message: string } }>;
   }) {
     const router = new JsonUdsRouter();
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -57,6 +59,12 @@ describe("runInit (T5.3 wizard)", () => {
     router.register("POST", "/secrets", async ({ body }) => {
       calls.push({ method: "POST", path: "/secrets", body });
       return { status: 200, body: { set: true } };
+    });
+    let verifyCount = 0;
+    router.register("POST", "/plugins/:id/invoke", async ({ params, body }) => {
+      calls.push({ method: "POST", path: `/plugins/${params.id}/invoke`, body });
+      const outcomes = overrides?.dnsVerify ?? [{ ok: true as const, result: { zone: "example.tld", records: 4, aRecords: [] } }];
+      return { status: 200, body: outcomes[verifyCount++] ?? outcomes.at(-1)! };
     });
     router.register("POST", "/framework", async ({ body }) => {
       calls.push({ method: "POST", path: "/framework", body });
@@ -509,5 +517,45 @@ describe("runInit (T5.3 wizard)", () => {
       lanIp: "192.168.1.10",
     });
     expect(hostNetworkFromEnv({})).toEqual({});
+  });
+
+  it("checks the Namecheap credentials right after storing them; on an allowlist failure, re-entering fixes it", async () => {
+    const { socketPath, statusDir, calls } = await bootFakeAdmin({
+      dnsVerify: [
+        { ok: false, error: { code: "invoke_error", message: "Namecheap API refused the request -- add this host's WAN IP to the Namecheap API allowlist" } },
+        { ok: true, result: { zone: "example.tld", records: 4, aRecords: [] } },
+      ],
+    });
+    const out = captureOutput();
+    // basics, dns, network(bridge), review, then: verify fails -> "r" -> new key (keep user/username) -> verify ok
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "u", "un", "bad-key", "n", "", "r", "", "", "good-key"]);
+    const code = await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
+    expect(code).toBe(0);
+    const text = out.lines.join("\n");
+    expect(text).toMatch(/FAILED: Namecheap API refused the request -- add this host's WAN IP/);
+    expect(text).toMatch(/OK: example\.tld is in the account/);
+    const keys = calls.filter((c) => c.path === "/secrets" && (c.body as { name: string }).name === "dns-namecheap/api-key").map((c) => (c.body as { value: string }).value);
+    expect(keys).toEqual(["bad-key", "good-key"]);
+    expect(calls.find((c) => c.path === "/plugins/dns-namecheap/invoke")?.body).toEqual({ task: "dns.verify", input: { zone: "example.tld" } });
+    expect(calls.some((c) => c.path === "/framework")).toBe(true);
+  });
+
+  it("'q' at a failed credential check aborts before the framework doc is written", async () => {
+    const { socketPath, statusDir, calls } = await bootFakeAdmin({ dnsVerify: [{ ok: false, error: { code: "e", message: "domain not in this account" } }] });
+    const out = captureOutput();
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "u", "un", "k", "n", "", "q"]);
+    expect(await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} })).toBe(1);
+    expect(calls.some((c) => c.path === "/framework")).toBe(false);
+  });
+
+  it("says so when the wildcard A record already points at the WAN IP", async () => {
+    const { socketPath, statusDir } = await bootFakeAdmin({
+      wanIp: "203.0.113.5",
+      dnsVerify: [{ ok: true, result: { zone: "example.tld", records: 2, aRecords: [{ name: "*.example.tld", address: "203.0.113.5" }] } }],
+    });
+    const out = captureOutput();
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "u", "un", "k", "n", ""]);
+    await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
+    expect(out.lines.join("\n")).toMatch(/DNS: \*\.example\.tld already points at 203\.0\.113\.5 -- nothing to do/);
   });
 });

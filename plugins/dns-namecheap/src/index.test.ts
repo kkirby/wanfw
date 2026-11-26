@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   PACKAGE_NAME,
   applyDnsRecord,
+  verifyZone,
   getHosts,
   setHosts,
   NamecheapApiError,
@@ -376,6 +377,36 @@ describe("dns-namecheap plugin (§6.1, §9)", () => {
     it("throws on Status=\"ERROR\" even when no <Errors> block explains why", async () => {
       const { fetchFn } = fakeFetch([`<?xml version="1.0"?><ApiResponse Status="ERROR"></ApiResponse>`]);
       await expect(getHosts(fetchFn, config, "example.tld")).rejects.toThrow(NamecheapApiError);
+    });
+  });
+
+  describe("verifyZone (dns.verify)", () => {
+    it("reads the registrable zone without writing, and lists A records by full name", async () => {
+      const { fetchFn, methods, calls } = fakeFetch([
+        xmlWithHosts([
+          { type: "A", name: "*.home", address: "203.0.113.7" },
+          { type: "A", name: "@", address: "203.0.113.8" },
+          { type: "TXT", name: "@", address: "v=spf1 -all" },
+        ]),
+      ]);
+      const result = await verifyZone(fetchFn, config, "home.example.com");
+      expect(result).toEqual({
+        zone: "example.com",
+        records: 3,
+        aRecords: [
+          { name: "*.home.example.com", address: "203.0.113.7" },
+          { name: "example.com", address: "203.0.113.8" },
+        ],
+      });
+      expect(methods).toEqual(["GET"]);
+      expect(calls[0]).toMatch(/Command=namecheap\.domains\.dns\.getHosts/);
+    });
+
+    it("surfaces the allowlist error with the fix", async () => {
+      const { fetchFn } = fakeFetch([
+        '<?xml version="1.0"?><ApiResponse Status="ERROR"><Errors><Error Number="1011150">Invalid request IP: 1.2.3.4</Error></Errors></ApiResponse>',
+      ]);
+      await expect(verifyZone(fetchFn, config, "example.com")).rejects.toThrow(/add this host's WAN IP to the Namecheap API allowlist/);
     });
   });
 });

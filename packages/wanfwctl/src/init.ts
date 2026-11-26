@@ -393,18 +393,40 @@ export async function runInit(deps: InitDeps): Promise<number> {
   }
   deps.stdout(`  trusted: ${PRODUCTION_BUILTIN_IDS.join(", ")}`);
 
-  deps.stdout("\nStoring DNS provider credentials...");
-  for (const [name, value] of [
-    ["dns-namecheap/api-user", dns.apiUser],
-    ["dns-namecheap/username", dns.username],
-    ["dns-namecheap/api-key", dns.apiKey],
-  ] as const) {
-    if (value === undefined) continue; // operator kept the existing store value unchanged
-    const res = await adminRequest(deps.adminSocketPath, "POST", "/secrets", { name, value });
-    if (res.status < 200 || res.status >= 300) {
-      deps.stderr(`error: storing secret '${name}' failed: ${JSON.stringify(res.body)}`);
+  // Store the credentials, then prove them against Namecheap right away:
+  // a wrong key, a missing API allowlist entry, or a domain in another
+  // account otherwise only shows up minutes into the first cert order.
+  let verified: DnsVerifyResult | undefined;
+  for (;;) {
+    deps.stdout("\nStoring DNS provider credentials...");
+    for (const [name, value] of [
+      ["dns-namecheap/api-user", dns.apiUser],
+      ["dns-namecheap/username", dns.username],
+      ["dns-namecheap/api-key", dns.apiKey],
+    ] as const) {
+      if (value === undefined) continue; // operator kept the existing store value unchanged
+      const res = await adminRequest(deps.adminSocketPath, "POST", "/secrets", { name, value });
+      if (res.status < 200 || res.status >= 300) {
+        deps.stderr(`error: storing secret '${name}' failed: ${JSON.stringify(res.body)}`);
+        return 1;
+      }
+    }
+
+    deps.stdout(`Checking the Namecheap credentials against ${basics.domain}...`);
+    const check = await verifyDns(deps.adminSocketPath, basics.domain);
+    if (check.ok) {
+      verified = check.result;
+      deps.stdout(`  OK: ${check.result.zone} is in the account (${check.result.records} DNS records; nothing was changed).`);
+      break;
+    }
+    deps.stdout(`  FAILED: ${check.message}`);
+    const choice = (await deps.prompt("  [r]e-enter the credentials, [c]ontinue anyway, or [q]uit? [r] ")).trim().toLowerCase();
+    if (choice === "q") {
+      deps.stdout("aborted");
       return 1;
     }
+    if (choice === "c") break;
+    dns = await collectDns(deps, {}, { apiUser: true, username: true, apiKey: true });
   }
 
   const framework = {
@@ -487,7 +509,13 @@ export async function runInit(deps: InitDeps): Promise<number> {
       : net.networkProvider === "network-macvlan"
         ? "Forward WAN:443 and WAN:80 to the proxy's macvlan address -- it isn't known yet; `wanfwctl status` shows it (and the exact forward lines) once the proxy is up."
         : "Forward WAN:443 and WAN:80 to this host's LAN IP.";
-  const dnsInstruction = `Point DNS: *.${basics.domain} A ${wanIp ?? "<your WAN IP>"}`;
+  const wildcard = verified?.aRecords.find((r) => r.name.toLowerCase() === `*.${basics.domain}`.toLowerCase());
+  const dnsInstruction =
+    wildcard && wanIp && wildcard.address === wanIp
+      ? `DNS: *.${basics.domain} already points at ${wanIp} -- nothing to do.`
+      : wildcard
+        ? `Point DNS: *.${basics.domain} A ${wanIp ?? "<your WAN IP>"} (it currently points at ${wildcard.address})`
+        : `Point DNS: *.${basics.domain} A ${wanIp ?? "<your WAN IP>"}`;
 
   // T5.5: mirrored read-only onto tier1's setup page (via GET
   // /operator-info) so the operator isn't relying on terminal scrollback
@@ -530,6 +558,23 @@ function deriveNetworkDraft(existingSpec: Record<string, unknown> | undefined): 
     reservedCidr: macvlan.reservedCidr,
     gateway: macvlan.gateway,
   };
+}
+
+interface DnsVerifyResult {
+  zone: string;
+  records: number;
+  aRecords: Array<{ name: string; address: string }>;
+}
+
+async function verifyDns(adminSocketPath: string, domain: string): Promise<{ ok: true; result: DnsVerifyResult } | { ok: false; message: string }> {
+  try {
+    const res = await adminRequest(adminSocketPath, "POST", "/plugins/dns-namecheap/invoke", { task: "dns.verify", input: { zone: domain } });
+    const body = res.body as { ok?: boolean; result?: DnsVerifyResult; error?: { message?: string }; message?: string };
+    if (res.status >= 200 && res.status < 300 && body.ok && body.result) return { ok: true, result: body.result };
+    return { ok: false, message: body.error?.message ?? body.message ?? `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, message: (err as Error).message };
+  }
 }
 
 async function readRunCount(adminSocketPath: string): Promise<number> {

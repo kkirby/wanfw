@@ -6,7 +6,7 @@ import { StateStore } from "./state-store/store.js";
 import { FakeDockerClient } from "./execute/fake-docker-client.js";
 import { EXPOSURE_NETWORK_NAME, PROXY_CONTAINER_NAME } from "./execute/proxy-container.js";
 import { ensureContainer, ensureNetwork } from "./execute/ensure.js";
-import { builtinConsistencyCheck, runDoctorChecks, type DoctorCheck } from "./doctor.js";
+import { builtinConsistencyCheck, reconcileCheck, runDoctorChecks, servicesCheck, type DoctorCheck } from "./doctor.js";
 
 function find(checks: DoctorCheck[], name: string): DoctorCheck {
   const c = checks.find((c) => c.name === name);
@@ -70,7 +70,7 @@ describe("runDoctorChecks (T5.4)", () => {
     const store = await freshStore();
     const checks = await runDoctorChecks({ store, docker: new FakeDockerClient() });
     expect(find(checks, "framework-doc").status).toBe("fail");
-    expect(checks.map((c) => c.name)).toEqual(["docker-socket", "builtins", "framework-doc"]); // init-independent checks only
+    expect(checks.map((c) => c.name)).toEqual(["docker-socket", "pluginhost", "builtins", "framework-doc"]); // init-independent checks only
   });
 
   describe("builtins (orchestrator image vs pluginhost image vs trust)", () => {
@@ -290,5 +290,34 @@ describe("runDoctorChecks (T5.4)", () => {
       expect(check.status).toBe("fail");
       expect(check.message).toMatch(/is a bridge network but network-macvlan needs macvlan/);
     });
+  });
+});
+
+describe("doctor: reconcile freshness, services, pluginhost", () => {
+  const now = new Date("2026-07-01T00:10:00Z");
+
+  it("reconcile: pass when recent, warn when stale, fail with the real error", () => {
+    expect(reconcileCheck({ phase: "live", ts: "x", version: "v", lastRunAt: "2026-07-01T00:09:30Z", runCount: 12 }, now)).toEqual({
+      name: "reconcile",
+      status: "pass",
+      message: "last reconcile 30s ago (run #12), phase live",
+    });
+    expect(reconcileCheck({ phase: "live", ts: "x", version: "v", lastRunAt: "2026-07-01T00:00:00Z", runCount: 3 }, now).status).toBe("warn");
+    const failed = reconcileCheck(
+      { phase: "error", ts: "x", version: "v", lastRunAt: "2026-07-01T00:09:59Z", lastError: { stage: "execute", plugin: "proxy-caddy", message: "caddy validate failed" } },
+      now,
+    );
+    expect(failed.status).toBe("fail");
+    expect(failed.message).toMatch(/\[execute\/proxy-caddy\] caddy validate failed/);
+    expect(reconcileCheck({ phase: "reconciling", ts: "x", version: "v" }, now).status).toBe("warn");
+  });
+
+  it("services: failing beats degraded beats waiting; all live passes", () => {
+    expect(servicesCheck([{ serviceId: "a", phase: "live" }, { serviceId: "b", phase: "error", lastError: { message: "exited with code 1" } }])).toMatchObject({
+      status: "fail",
+      message: expect.stringMatching(/failing: b \(exited with code 1\)/),
+    });
+    expect(servicesCheck([{ serviceId: "k", phase: "pending-approval" }]).message).toMatch(/wanfwctl approve/);
+    expect(servicesCheck([{ serviceId: "a", phase: "live" }])).toMatchObject({ status: "pass", message: "1 of 1 service(s) live" });
   });
 });

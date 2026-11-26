@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { request as httpsRequest } from "node:https";
-import { applyDnsRecord, type DnsApplyInput } from "./apply.js";
+import { applyDnsRecord, verifyZone, type DnsApplyInput } from "./apply.js";
 import { registrableZone, type FetchFn, type FetchInit, type NamecheapConfig } from "./namecheap-client.js";
 
 /**
@@ -125,6 +125,12 @@ rl.on("line", (line) => {
       }
 
       id = msg.id;
+      if (msg.method === "dns.verify") {
+        const { zone } = msg.params as { zone: string };
+        const result = await verifyZone(realFetch, await loadConfig(), zone);
+        process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+        return;
+      }
       if (msg.method !== "dns.apply") {
         process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: `no such task: ${msg.method}` } })}\n`);
         return;
