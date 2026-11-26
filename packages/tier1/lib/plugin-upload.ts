@@ -50,8 +50,6 @@ export async function streamUploadToStaging(
       if (done) break;
       bytesWritten += value.byteLength;
       if (bytesWritten > maxBytes) {
-        writeStream.destroy();
-        await unlink(tarPath).catch(() => {});
         throw new UploadTooLargeError(`bundle exceeds ${maxBytes} bytes`);
       }
       const ok = writeStream.write(value);
@@ -63,6 +61,16 @@ export async function streamUploadToStaging(
       writeStream.end((err: Error | null | undefined) => (err ? reject(err) : resolve()));
     });
   } catch (err) {
+    // Wait for the stream to actually close before unlinking: createWriteStream
+    // opens its file asynchronously, so destroying it on the very first chunk
+    // (an oversized upload) used to race -- the unlink ran before the open
+    // finished, and the stream then created the temp file anyway, leaving a
+    // stray .upload-*.tar in staging.
+    await new Promise<void>((resolve) => {
+      if (writeStream.closed) return resolve();
+      writeStream.once("close", () => resolve());
+      writeStream.destroy();
+    });
     await unlink(tarPath).catch(() => {});
     throw err;
   }
