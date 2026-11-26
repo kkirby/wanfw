@@ -63,7 +63,7 @@ describe("VALIDATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11" } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
 
     const stage = buildValidateStage({ store });
@@ -102,7 +102,7 @@ describe("VALIDATE stage", () => {
       // /dev/sda -- outside its granted device scope.
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/sda"] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
 
     const stage = buildValidateStage({ store });
@@ -135,7 +135,7 @@ describe("VALIDATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11" } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
 
     const stage = buildValidateStage({ store });

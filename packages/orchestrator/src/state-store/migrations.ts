@@ -128,6 +128,22 @@ export const MIGRATIONS: Migration[] = [
     // port-forward to a device key it by MAC). Null = derive from the IP.
     sql: `ALTER TABLE ipam_allocations ADD COLUMN mac TEXT;`,
   },
+  {
+    id: 5,
+    // Every `_acme-challenge` TXT record the DNS broker has set and not yet
+    // seen deleted -- so the renewal job can clean up after an issuance
+    // that was killed before its own `finally` cleanup ran.
+    sql: `
+      CREATE TABLE IF NOT EXISTS dns_challenge_records (
+        zone TEXT NOT NULL,
+        name TEXT NOT NULL,
+        value TEXT NOT NULL,
+        plugin_id TEXT NOT NULL,
+        set_at TEXT NOT NULL,
+        PRIMARY KEY (zone, name, value)
+      );
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

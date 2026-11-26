@@ -19,6 +19,17 @@
       "additionalProperties": false
     },
     "strictApprovals": { "type": "string", "enum": ["powerful", "all"], "default": "powerful" },
+    "certs": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["per-service", "wildcard"],
+          "description": "per-service: one certificate per service hostname (isolated; every hostname appears in public CT logs). wildcard: one *.<domain> certificate for every single-label host (nothing new to issue per service; hostnames stay private). Defaults to per-service."
+        }
+      },
+      "additionalProperties": false
+    },
     "network": {
       "type": "object",
       "properties": {

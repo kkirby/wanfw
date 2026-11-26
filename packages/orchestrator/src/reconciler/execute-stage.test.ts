@@ -57,7 +57,7 @@ describe("EXECUTE stage (T3.8)", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11", env: { TZ: "UTC" } } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "wanfw_certs", proxycfgVolumeName: "wanfw_proxycfg" });
 
@@ -90,7 +90,7 @@ describe("EXECUTE stage (T3.8)", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11" } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "wanfw_certs", proxycfgVolumeName: "wanfw_proxycfg" });
     const ctx = { desiredState, planGraph } as unknown as ReconcileRunContext;
@@ -114,7 +114,7 @@ describe("EXECUTE stage (T3.8)", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const gateSnapshot = new Map<string, GatedService>([
       ["jellyfin", { serviceId: "jellyfin", tier: "powerful", projectionHash: "h", humanRendering: "x", approved: false, banners: [] }],
@@ -135,7 +135,7 @@ describe("EXECUTE stage (T3.8)", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const gateSnapshot = new Map<string, GatedService>([
       ["jellyfin", { serviceId: "jellyfin", tier: "powerful", projectionHash: "h", humanRendering: "x", approved: true, banners: [] }],
@@ -156,7 +156,7 @@ describe("EXECUTE stage (T3.8)", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11" } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "wanfw_certs", proxycfgVolumeName: "wanfw_proxycfg" });
 
@@ -201,7 +201,7 @@ describe("EXECUTE stage (T3.8)", () => {
       },
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11" } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "wanfw_certs", proxycfgVolumeName: "wanfw_proxycfg" });
     const result = await stage.run({ desiredState, planGraph } as unknown as ReconcileRunContext);
@@ -224,7 +224,7 @@ describe("EXECUTE stage (T3.8)", () => {
       servicePlans: { kavita: { image: "kavita/kavita:latest" } },
       routes: [],
       proxyRender: { filename: "Caddyfile", content: "kavita.example.tld {\n\treverse_proxy wanfw_kavita:5000\n}\n", reloadCmd: ["caddy", "reload"] },
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const stage = buildExecuteStage({ store, docker, proxycfgDir, certsVolumeName: "wanfw_certs", proxycfgVolumeName: "wanfw_proxycfg" });
     const result = await stage.run({ desiredState, planGraph } as unknown as ReconcileRunContext);
@@ -251,7 +251,7 @@ describe("EXECUTE stage (T3.8)", () => {
         networkPlan: bridgePlan,
         servicePlans: Object.fromEntries(ids.map((id) => [id, { image: `${id}:latest` }])),
         routes: [],
-        certRequirements: { mode: "internal-ca", names: [] },
+        certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
       };
     }
 

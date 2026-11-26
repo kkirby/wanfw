@@ -8,6 +8,8 @@ export interface ReconcileEngineOptions {
   stages: NamedStage[];
   log: Logger;
   onOutcome?: (outcome: ReconcileOutcome) => void;
+  /** Out-of-pipeline degradations folded into each run's outcome (e.g. the renewal job's paused issuance). */
+  degradationSources?: Array<() => StageError | undefined>;
 }
 
 /**
@@ -29,6 +31,7 @@ export class ReconcileEngine {
   private stages: NamedStage[];
   private log: Logger;
   private onOutcome?: (outcome: ReconcileOutcome) => void;
+  private degradationSources: Array<() => StageError | undefined>;
   private runningPromise: Promise<void> | null = null;
   private pendingRerun = false;
   private runCount = 0;
@@ -39,6 +42,7 @@ export class ReconcileEngine {
     this.stages = options.stages;
     this.log = options.log;
     this.onOutcome = options.onOutcome;
+    this.degradationSources = options.degradationSources ?? [];
   }
 
   getRunCount(): number {
@@ -108,7 +112,12 @@ export class ReconcileEngine {
     // made `wanfwctl init` announce "proxy is up" before anything existed.
     const failing = [...serviceErrors(ctx).values()];
     const preInit = !fatal && !(ctx.desiredState as { framework?: unknown } | undefined)?.framework;
-    const degradedReason = ctx.degraded === true ? (ctx.degradedReason as StageError | undefined) : undefined;
+    const reasons = [
+      ...(ctx.degraded === true && ctx.degradedReason ? [ctx.degradedReason as StageError] : []),
+      ...this.degradationSources.map((source) => source()).filter((r): r is StageError => r !== undefined),
+    ];
+    const degradedReason: StageError | undefined =
+      reasons.length === 0 ? undefined : reasons.length === 1 ? reasons[0] : { stage: reasons[0]!.stage, message: reasons.map((r) => r.message).join("; ") };
     const servicesSummary: StageError | undefined =
       failing.length > 0
         ? {

@@ -81,7 +81,7 @@ describe("PLAN stage", () => {
     expect(result.ok).toBe(true);
     const snapshot = canonicalJSONStringify(ctx.planGraph as unknown as JsonValue);
     expect(snapshot).toMatchInlineSnapshot(
-      `"{"certRequirements":{"mode":"internal-ca","names":["jellyfin","kavita"]},"networkPlan":{"endpoint":{"kind":"host-ports","ports":[{"container":443,"host":443}]},"properties":{"dedicatedL2":false,"hairpinCaveat":false,"hostIsolated":false},"resources":[{"kind":"bridge","name":"wanfw_exposure"}]},"proxyRender":{"caddyfile":"# rendered","reloadDirective":"caddy reload"},"routes":[{"backendPort":8096,"backendProtocol":"http","hostname":"jellyfin","serviceId":"jellyfin"},{"backendPort":5000,"backendProtocol":"http","hostname":"kavita","serviceId":"kavita"}],"servicePlans":{"jellyfin":{"devices":[],"image":"placeholder","mounts":[]},"kavita":{"devices":[],"image":"placeholder","mounts":[]}}}"`,
+      `"{"certRequirements":{"certs":[],"mode":"per-service","modeChosen":false,"unissuable":[{"hostname":"jellyfin","reason":"outside the base domain example.tld","serviceId":"jellyfin"},{"hostname":"kavita","reason":"outside the base domain example.tld","serviceId":"kavita"}]},"networkPlan":{"endpoint":{"kind":"host-ports","ports":[{"container":443,"host":443}]},"properties":{"dedicatedL2":false,"hairpinCaveat":false,"hostIsolated":false},"resources":[{"kind":"bridge","name":"wanfw_exposure"}]},"proxyRender":{"caddyfile":"# rendered","reloadDirective":"caddy reload"},"routeCerts":[{"hostname":"jellyfin","serviceId":"jellyfin","source":"internal"},{"hostname":"kavita","serviceId":"kavita","source":"internal"}],"routes":[{"backendPort":8096,"backendProtocol":"http","hostname":"jellyfin","serviceId":"jellyfin"},{"backendPort":5000,"backendProtocol":"http","hostname":"kavita","serviceId":"kavita"}],"servicePlans":{"jellyfin":{"devices":[],"image":"placeholder","mounts":[]},"kavita":{"devices":[],"image":"placeholder","mounts":[]}}}"`,
     );
   });
 
@@ -175,54 +175,98 @@ describe("PLAN stage", () => {
     expect(result.error?.message).toBe("probe declined");
   });
 
-  it("cert requirements list unique, sorted hostnames (M2 short-circuit to internal-ca)", async () => {
+  it("derives one cert per service in per-service mode, and one wildcard (plus apex/multi-label exceptions) in wildcard mode", async () => {
+    const services = new Map([
+      ["apex", serviceDoc("apex", "example.tld", 80)],
+      ["jellyfin", serviceDoc("jellyfin", "jellyfin.example.tld", 8096)],
+      ["kavita", serviceDoc("kavita", "kavita.example.tld", 5000)],
+      ["deep", serviceDoc("deep", "a.b.example.tld", 80)],
+    ]);
+    const invoker = fakeInvoker({ "network-bridge:network.plan": {}, "deploy-docker:deploy.plan": {}, "proxy-caddy:proxy.render": {} });
+    const run = async (mode?: string) => {
+      const framework = frameworkDoc();
+      if (mode) (framework.spec as Record<string, unknown>).certs = { mode };
+      const ctx: ReconcileRunContext = { desiredState: { framework, services, pluginConfigs: new Map(), errors: [] } };
+      await buildPlanStage({ invokePlugin: invoker }).run(ctx);
+      return (ctx.planGraph as PlanGraph).certRequirements;
+    };
+
+    const perService = await run();
+    expect(perService.mode).toBe("per-service");
+    expect(perService.modeChosen).toBe(false);
+    expect(perService.certs.map((c) => [c.certName, c.names])).toEqual([
+      ["svc-apex", ["example.tld"]],
+      ["svc-deep", ["a.b.example.tld"]],
+      ["svc-jellyfin", ["jellyfin.example.tld"]],
+      ["svc-kavita", ["kavita.example.tld"]],
+    ]);
+
+    const wildcard = await run("wildcard");
+    expect(wildcard.certs.map((c) => [c.certName, c.names, c.serviceIds])).toEqual([
+      ["wildcard.example.tld", ["*.example.tld"], ["jellyfin", "kavita"]],
+      ["svc-apex", ["example.tld"], ["apex"]],
+      ["svc-deep", ["a.b.example.tld"], ["deep"]],
+    ]);
+  });
+
+  it("gives each route its own cert's TLS paths (per-service mode), and the catch-all a served cert", async () => {
     const desiredState: DesiredState = {
       framework: frameworkDoc(),
       services: new Map([
-        ["jellyfin", serviceDoc("jellyfin", "jellyfin", 8096)],
-        ["kavita", serviceDoc("kavita", "kavita", 5000)],
+        ["jellyfin", serviceDoc("jellyfin", "jellyfin.example.tld", 8096)],
+        ["kavita", serviceDoc("kavita", "kavita.example.tld", 5000)],
       ]),
       pluginConfigs: new Map(),
       errors: [],
     };
-    const invoker = fakeInvoker({
-      "network-bridge:network.plan": {},
-      "deploy-docker:deploy.plan": {},
-      "proxy-caddy:proxy.render": {},
-    });
-    const stage = buildPlanStage({ invokePlugin: invoker });
-    const ctx: ReconcileRunContext = { desiredState };
-    await stage.run(ctx);
-
-    const graph = ctx.planGraph as { certRequirements: { mode: string; names: string[] } };
-    expect(graph.certRequirements).toEqual({ mode: "internal-ca", names: ["jellyfin", "kavita"] });
-  });
-
-  it("forwards the looked-up wildcard cert paths to proxy.render when lookupCertPaths finds one (T4.5)", async () => {
-    const desiredState: DesiredState = {
-      framework: frameworkDoc(),
-      services: new Map([["jellyfin", serviceDoc("jellyfin", "jellyfin", 8096)]]),
-      pluginConfigs: new Map(),
-      errors: [],
-    };
     let renderArgs: unknown;
-    const invoker: PluginInvoker = async (pluginId, task, args) => {
+    const invoker: PluginInvoker = async (_pluginId, task, args) => {
       if (task === "proxy.render") renderArgs = args;
       return { ok: true, result: {} };
     };
+    const paths = (n: string) => ({ certPath: `/data/certs/${n}/gen-1/fullchain.pem`, keyPath: `/data/certs/${n}/gen-1/key.pem` });
+    const ctx: ReconcileRunContext = { desiredState };
     const stage = buildPlanStage({
       invokePlugin: invoker,
-      lookupCertPaths: (name) => (name === "wildcard" ? { certPath: "/data/certs/wildcard/gen-1/fullchain.pem", keyPath: "/data/certs/wildcard/gen-1/key.pem" } : undefined),
+      now: () => new Date("2026-07-01T00:00:00Z"),
+      listStoredCerts: () => [{ name: "svc-jellyfin", names: ["jellyfin.example.tld"], notAfter: "2026-09-01T00:00:00Z", paths: paths("svc-jellyfin") }],
     });
-    await stage.run({ desiredState });
+    await stage.run(ctx);
 
     expect(renderArgs).toEqual({
-      routes: [{ serviceId: "jellyfin", hostname: "jellyfin", backendPort: 8096, backendProtocol: "http" }],
-      cert: { certPath: "/data/certs/wildcard/gen-1/fullchain.pem", keyPath: "/data/certs/wildcard/gen-1/key.pem" },
+      routes: [
+        { serviceId: "jellyfin", hostname: "jellyfin.example.tld", backendPort: 8096, backendProtocol: "http", tls: paths("svc-jellyfin") },
+        { serviceId: "kavita", hostname: "kavita.example.tld", backendPort: 5000, backendProtocol: "http" },
+      ],
+      cert: paths("svc-jellyfin"),
     });
+    const graph = ctx.planGraph as PlanGraph;
+    expect(graph.certRequirements.certs.map((c) => c.certName)).toEqual(["svc-jellyfin", "svc-kavita"]);
+    expect(graph.routeCerts.map((r) => [r.serviceId, r.source])).toEqual([["jellyfin", "preferred"], ["kavita", "internal"]]);
   });
 
-  it("omits cert from proxy.render input when no lookupCertPaths is provided", async () => {
+  it("keeps serving the old combined cert as a fallback until each route's own cert exists (no outage on upgrade)", async () => {
+    const desiredState: DesiredState = {
+      framework: frameworkDoc(),
+      services: new Map([["kavita", serviceDoc("kavita", "kavita.example.tld", 5000)]]),
+      pluginConfigs: new Map(),
+      errors: [],
+    };
+    const ctx: ReconcileRunContext = { desiredState };
+    await buildPlanStage({
+      invokePlugin: fakeInvoker({ "network-bridge:network.plan": {}, "deploy-docker:deploy.plan": {}, "proxy-caddy:proxy.render": {} }),
+      now: () => new Date("2026-07-01T00:00:00Z"),
+      listStoredCerts: () => [
+        { name: "wildcard", names: ["jellyfin.example.tld", "kavita.example.tld"], notAfter: "2026-09-01T00:00:00Z", paths: { certPath: "c", keyPath: "k" } },
+      ],
+    }).run(ctx);
+    expect((ctx.planGraph as PlanGraph).routeCerts).toEqual([
+      { serviceId: "kavita", hostname: "kavita.example.tld", preferred: "svc-kavita", source: "fallback", certName: "wildcard", paths: { certPath: "c", keyPath: "k" }, notAfter: "2026-09-01T00:00:00Z" },
+    ]);
+  });
+
+
+  it("omits cert from proxy.render input when no cert is stored", async () => {
     const desiredState: DesiredState = {
       framework: frameworkDoc(),
       services: new Map([["jellyfin", serviceDoc("jellyfin", "jellyfin", 8096)]]),

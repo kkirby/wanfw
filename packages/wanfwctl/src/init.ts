@@ -89,12 +89,24 @@ async function requireOrKeepSecret(deps: InitDeps, question: string, draftValue:
 interface Basics {
   domain: string;
   acmeEmail: string;
+  certMode: "per-service" | "wildcard";
 }
 
 async function collectBasics(deps: InitDeps, defaults?: Partial<Basics>): Promise<Basics> {
   const domain = await requireAnswer(deps, "Domain (e.g. example.tld)", defaults?.domain);
   const acmeEmail = await requireAnswer(deps, "ACME account email", defaults?.acmeEmail);
-  return { domain, acmeEmail };
+  deps.stdout(
+    [
+      "\nCertificates (free, from Let's Encrypt, via your DNS provider):",
+      "  per-service (default): one certificate per service. Each is issued and renewed on its own, so",
+      "    one failing never affects another -- but every hostname is listed in public Certificate",
+      "    Transparency logs (anyone can see you run e.g. jellyfin.<domain>).",
+      `  wildcard: one *.${domain} certificate covers every service; adding a service needs no new`,
+      "    certificate and hostnames stay private -- but one renewal problem affects them all.",
+    ].join("\n"),
+  );
+  const wildcard = await askYesNo(deps, "Use one wildcard certificate instead of one per service?", defaults?.certMode === "wildcard");
+  return { domain, acmeEmail, certMode: wildcard ? "wildcard" : "per-service" };
 }
 
 interface DnsDraft {
@@ -208,6 +220,7 @@ function describeDnsField(value: string | undefined): string {
 function printReview(deps: InitDeps, basics: Basics, dns: DnsDraft, net: NetworkResult): void {
   deps.stdout("\n--- Review ---");
   deps.stdout(`1) Domain & ACME email: ${basics.domain} / ${basics.acmeEmail}`);
+  deps.stdout(`   Certificates: ${basics.certMode === "wildcard" ? `one wildcard (*.${basics.domain})` : "one per service"}`);
   deps.stdout(
     `2) DNS credentials (Namecheap): api-user (${describeDnsField(dns.apiUser)}), ` +
       `username (${describeDnsField(dns.username)}), api-key (${describeDnsField(dns.apiKey)})`,
@@ -279,7 +292,13 @@ export async function runInit(deps: InitDeps): Promise<number> {
     apiKey: secretNames.has("dns-namecheap/api-key"),
   };
 
-  let basics = await collectBasics(deps, existingSpec as Partial<Basics> | undefined);
+  const prior = existingSpec as { domain?: string; acmeEmail?: string; certs?: { mode?: string } } | undefined;
+  let basics = await collectBasics(
+    deps,
+    prior
+      ? { domain: prior.domain, acmeEmail: prior.acmeEmail, ...(prior.certs?.mode === "wildcard" ? { certMode: "wildcard" as const } : {}) }
+      : undefined,
+  );
   let dns = await collectDns(deps, {}, dnsAlreadySet);
   let net = await collectNetwork(deps, deriveNetworkDraft(existingSpec));
 
@@ -355,6 +374,7 @@ export async function runInit(deps: InitDeps): Promise<number> {
       domain: basics.domain,
       deploymentMode: "subdomain",
       acmeEmail: basics.acmeEmail,
+      certs: { mode: basics.certMode },
       roles: {
         networkProvider: net.networkProvider,
         proxyEngine: "proxy-caddy",

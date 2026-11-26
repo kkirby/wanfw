@@ -323,6 +323,7 @@ export function buildStatusSocketRouter(
     if (!extra?.store) return { status: 200, body: { checks: [] } };
     const connection = extra.pluginConnectionHolder?.connection;
     const checks = await runDoctorChecks({
+      ...(extra?.certsDir ? { listCerts: () => listCerts(extra.certsDir!) } : {}),
       dockerSocketPath: extra.dockerSocketPath,
       store: extra.store,
       docker: extra.docker,

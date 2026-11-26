@@ -29,8 +29,10 @@ export interface RenewalState {
   consecutiveFailures: number;
   /** The real error from the most recent failed renewal attempt, so an operator can see *why* it's retrying, not just that it is. */
   lastError?: { code: string; message: string };
-  /** Derived projection of the backoff/pace schedule (`computeNextAttemptAt`), persisted purely for display -- recomputed by the RENEWAL stage on every pass and never load-bearing for the due-ness decision itself. */
+  /** Derived projection of the backoff/pace schedule (`computeNextAttemptAt`), persisted purely for display -- recomputed by the renewal job on every pass and never load-bearing for the due-ness decision itself. */
   nextAttemptAt?: string;
+  /** Set while nothing requires or serves this cert; it's deleted once this is old enough (renewal/job.ts). */
+  unreferencedSince?: string;
 }
 
 export const INITIAL_RENEWAL_STATE: RenewalState = { consecutiveFailures: 0 };
@@ -42,6 +44,8 @@ export interface RenewalDecisionInput {
   storedAt?: string;
   /** Whether the currently stored generation's SAN set matches what's currently desired (from PLAN's certRequirements.names). */
   namesMatch: boolean;
+  /** The stored generation's real expiry, when known -- preferred over storedAt + 90 days. */
+  notAfter?: string;
   state: RenewalState;
 }
 
@@ -70,9 +74,10 @@ function dueByBackoffOrPace(now: Date, state: RenewalState, paceMs: number): boo
   return now.getTime() >= nextEligibleAtMs(state, paceMs);
 }
 
-/** Remaining days on the currently stored generation, or undefined if none has ever been stored. */
-export function remainingDays(now: Date, storedAt: string | undefined): number | undefined {
+/** Remaining days on the currently stored generation (from its real notAfter when known), or undefined if none has ever been stored. */
+export function remainingDays(now: Date, storedAt: string | undefined, notAfter?: string): number | undefined {
   if (!storedAt) return undefined;
+  if (notAfter) return (Date.parse(notAfter) - now.getTime()) / 86_400_000;
   const ageMs = now.getTime() - new Date(storedAt).getTime();
   return CERT_LIFETIME_DAYS - ageMs / 86_400_000;
 }
@@ -86,14 +91,14 @@ export function remainingDays(now: Date, storedAt: string | undefined): number |
  * name.
  */
 export function computeRenewalDecision(input: RenewalDecisionInput): RenewalDecision {
-  const { now, certName, storedAt, namesMatch, state } = input;
+  const { now, certName, storedAt, namesMatch, state, notAfter } = input;
 
   if (!storedAt || !namesMatch) {
     if (!dueByBackoffOrPace(now, state, 0)) return { due: false, reason: "backoff" };
     return { due: true, reason: storedAt ? "san-mismatch" : "uncovered" };
   }
 
-  const remaining = remainingDays(now, storedAt)!;
+  const remaining = remainingDays(now, storedAt, notAfter)!;
   if (remaining > RENEW_WITHIN_DAYS) {
     return { due: false, reason: "not-yet-due" };
   }
@@ -115,11 +120,13 @@ export function computeRenewalDecision(input: RenewalDecisionInput): RenewalDeci
  * as `computeRenewalDecision`, same purity/clock-injection contract.
  */
 export function computeNextAttemptAt(input: RenewalDecisionInput): string {
-  const { now, certName, storedAt, namesMatch, state } = input;
+  const { now, certName, storedAt, namesMatch, state, notAfter } = input;
   if (!storedAt || !namesMatch) {
     return new Date(Math.max(now.getTime(), nextEligibleAtMs(state, 0))).toISOString();
   }
-  const windowStartMs = new Date(storedAt).getTime() + (CERT_LIFETIME_DAYS - RENEW_WITHIN_DAYS) * 86_400_000;
+  const windowStartMs = notAfter
+    ? Date.parse(notAfter) - RENEW_WITHIN_DAYS * 86_400_000
+    : new Date(storedAt).getTime() + (CERT_LIFETIME_DAYS - RENEW_WITHIN_DAYS) * 86_400_000;
   const eligibleMs = nextEligibleAtMs(state, DAILY_MS + jitterMs(certName));
   return new Date(Math.max(now.getTime(), windowStartMs, eligibleMs)).toISOString();
 }

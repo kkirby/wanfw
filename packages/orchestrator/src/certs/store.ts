@@ -1,6 +1,6 @@
 import { mkdirSync, existsSync, readFileSync, writeFileSync, chmodSync, rmSync, readdirSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import type { RenewalState } from "../renewal/scheduler.js";
+import { CERT_LIFETIME_DAYS, type RenewalState } from "../renewal/scheduler.js";
 
 /**
  * Cert volume (§6.6, §9, T4.5): `wanfw_certs/<name>/gen-<N>/{fullchain.pem,key.pem}`,
@@ -18,6 +18,8 @@ const RETAINED_GENERATIONS = 3; // previous 3 generations kept for rollback, per
 export interface CertMeta {
   names: string[];
   storedAt: string;
+  /** Real expiry, recorded by certs.store from the certificate itself. */
+  notAfter?: string;
   [key: string]: unknown;
 }
 
@@ -201,4 +203,28 @@ export function listCerts(certsDir: string): CertListEntry[] {
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Every stored cert's currently served generation, for route selection:
+ * its names and expiry (the real notAfter recorded since certs.store started
+ * validating certs; storedAt + 90 days for generations stored before that).
+ */
+export function listStoredCertSummaries(certsDir: string): Array<{ name: string; names: string[]; notAfter: string; paths: CertPaths }> {
+  const out: Array<{ name: string; names: string[]; notAfter: string; paths: CertPaths }> = [];
+  for (const entry of listCerts(certsDir)) {
+    const paths = currentCertPaths(certsDir, entry.name);
+    if (!paths || !entry.meta) continue;
+    const notAfter =
+      typeof entry.meta.notAfter === "string"
+        ? entry.meta.notAfter
+        : new Date(Date.parse(entry.meta.storedAt) + CERT_LIFETIME_DAYS * 86_400_000).toISOString();
+    out.push({ name: entry.name, names: (entry.meta.names ?? []).map((n) => n.toLowerCase()), notAfter, paths });
+  }
+  return out;
+}
+
+/** Removes a cert entirely (every generation and its renewal state) -- used only for certs nothing requires or serves anymore. */
+export function removeCert(certsDir: string, name: string): void {
+  rmSync(nameDir(certsDir, name), { recursive: true, force: true });
 }

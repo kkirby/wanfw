@@ -101,7 +101,7 @@ describe("§1.2 negative acceptance (T6.6)", () => {
         },
       },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const validation = { evil: { tier: "powerful" as const } };
 

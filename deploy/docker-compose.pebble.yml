@@ -41,3 +41,9 @@ services:
     depends_on:
       - pebble
       - pebble-challtestsrv
+
+  orchestrator:
+    environment:
+      # Automatic issuance is spaced 2 minutes apart in production (ACME
+      # rate limits); a test run issuing several certs shouldn't idle for it.
+      WANFW_CERT_MIN_SPACING_MS: "3000"

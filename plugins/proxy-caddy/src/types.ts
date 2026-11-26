@@ -3,6 +3,8 @@ export interface RouteEntry {
   hostname: string;
   backendPort: number;
   backendProtocol: string;
+  /** This route's own cert (the orchestrator picks one per route); absent -> `cert`, else `tls internal`. */
+  tls?: CertPaths;
 }
 
 export interface CertPaths {
@@ -12,7 +14,7 @@ export interface CertPaths {
 
 export interface RenderInput {
   routes: RouteEntry[];
-  /** Stored cert/key paths from wanfw_certs (T4.5), or undefined if none has been issued yet -- falls back to `tls internal`. */
+  /** Default cert: the :443 catch-all's, and any route without its own `tls`. Undefined -> `tls internal`. */
   cert?: CertPaths;
 }
 

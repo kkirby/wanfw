@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Server } from "node:http";
 import { listenOnUnixSocket, JsonUdsRouter } from "@wanfw/orchestrator";
 import { runCli } from "./cli.js";
+import { formatCertList } from "./format-certs.js";
 import { EXIT_CODES } from "./exit-codes.js";
 
 function captureOutput() {
@@ -474,13 +475,28 @@ describe("wanfwctl-inner CLI", () => {
     return { socketPath, rollbackCalls: () => rollbackCalls };
   }
 
-  it("cert list: prints stored certs and their generations", async () => {
+  it("cert list --json: prints stored certs and their generations", async () => {
     const { socketPath } = await bootCertRouter();
     const out = captureOutput();
-    const code = await runCli(["cert", "list"], { adminSocketPath: socketPath, ...out });
+    const code = await runCli(["cert", "list", "--json"], { adminSocketPath: socketPath, ...out });
     expect(code).toBe(EXIT_CODES.ok);
     const body = JSON.parse(out.lines.join(""));
     expect(body.certs).toEqual([{ name: "wildcard", currentGeneration: 2, generations: [1, 2] }]);
+  });
+
+  it("cert list (default): a readable table with expiry and renewal status", () => {
+    const text = formatCertList({
+      certs: [
+        { name: "svc-jellyfin", currentGeneration: 1, meta: { names: ["jellyfin.example.tld"], notAfter: "2027-01-01T00:00:00Z" }, renewal: { consecutiveFailures: 0 } },
+        { name: "svc-kavita", currentGeneration: 0, renewal: { consecutiveFailures: 2, lastError: { message: "rate limited" }, nextAttemptAt: "2026-07-01T04:00:00Z" } },
+        { name: "wildcard", currentGeneration: 3, meta: { names: ["a.example.tld"] }, renewal: { consecutiveFailures: 0, unreferencedSince: "2026-07-01T00:00:00Z" } },
+      ],
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toMatch(/^CERT\s+EXPIRES\s+NAMES\s+STATUS$/);
+    expect(lines[1]).toMatch(/^svc-jellyfin\s+2027-01-01\s+jellyfin\.example\.tld\s+ok$/);
+    expect(lines[2]).toMatch(/FAILING x2: rate limited \(next try 2026-07-01T04:00:00Z\)/);
+    expect(lines[3]).toMatch(/unused since 2026-07-01/);
   });
 
   it("cert rollback: calls the admin socket with the name", async () => {

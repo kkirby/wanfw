@@ -1,5 +1,7 @@
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
 import type { JsonValue } from "@wanfw/core-schemas";
+import { deriveCertRequirements, type CertRequirements } from "../certs/requirements.js";
+import { selectRouteCerts, type RouteCert, type StoredCertSummary } from "../certs/routing.js";
 import { recordServiceError, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 
 /** RFC 1123 hostname: dot-separated labels of letters/digits/hyphens, no leading/trailing hyphen, at most 253 chars. */
@@ -28,11 +30,7 @@ export interface PlanRouteEntry {
   backendProtocol: string;
 }
 
-export interface CertRequirements {
-  /** M2 short-circuit (§7 PLAN note): real ACME derivation lands in T4.x; until then every name is served from Caddy's internal CA. */
-  mode: "internal-ca";
-  names: string[];
-}
+export type { CertRequirements } from "../certs/requirements.js";
 
 export interface CertPaths {
   certPath: string;
@@ -44,17 +42,34 @@ export interface PlanGraph {
   servicePlans: Record<string, unknown>;
   routes: PlanRouteEntry[];
   proxyRender?: unknown;
+  /** Which certs the framework needs (per the cert mode) -- the renewal job issues these. */
   certRequirements: CertRequirements;
+  /** The cert each route is actually served with right now. */
+  routeCerts: RouteCert[];
+}
+
+/** The renewal job reads the latest requirements from here (PLAN updates it every run). */
+export interface CertRequirementsHolder {
+  current?: CertRequirements;
+  /** Stored certs currently serving at least one route (never garbage-collected while true). */
+  servedCertNames?: string[];
 }
 
 export interface PlanStageDeps {
   invokePlugin: PluginInvoker;
-  /** Reads the current generation's cert/key paths for a stored cert name, or undefined if none has ever been stored (T4.5). Injected (rather than importing certs/store.js directly) so PLAN stays unit-testable without a real cert volume. */
-  lookupCertPaths?: (name: string) => CertPaths | undefined;
+  /** Every stored cert's served generation (names, expiry, paths). Injected so PLAN stays unit-testable without a real cert volume. */
+  listStoredCerts?: () => StoredCertSummary[];
+  requirementsHolder?: CertRequirementsHolder;
+  now?: () => Date;
 }
 
-/** Convention (T4.5): every route is served from one framework-wide cert stored under this name -- cert-letsencrypt-dns01 issues a single SAN cert covering every exposed hostname, matching graph.certRequirements.names. */
-export const WILDCARD_CERT_NAME = "wildcard";
+/** The single combined SAN cert every route was served from before cert modes existed. It keeps serving (as a fallback) until per-mode replacements are issued, is never renewed, and is retired once nothing uses it. */
+export const LEGACY_COMBINED_CERT_NAME = "wildcard";
+/** @deprecated alias for LEGACY_COMBINED_CERT_NAME. */
+export const WILDCARD_CERT_NAME = LEGACY_COMBINED_CERT_NAME;
+
+/** A served cert with fewer days than this left degrades the framework (the renewal job should have replaced it by now). */
+const ESCALATE_WITHIN_DAYS = 7;
 
 function boundDeployPluginId(service: LoadedDocument): string | undefined {
   const deploy = service.spec.deploy as { plugin?: string } | undefined;
@@ -93,7 +108,8 @@ export function buildPlanStage(deps: PlanStageDeps): NamedStage {
       const graph: PlanGraph = {
         servicePlans: {},
         routes: [],
-        certRequirements: { mode: "internal-ca", names: [] },
+        certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] },
+        routeCerts: [],
       };
 
       const networkProviderId = roles.networkProvider;
@@ -151,7 +167,6 @@ export function buildPlanStage(deps: PlanStageDeps): NamedStage {
           backendPort: expose.backendPort,
           backendProtocol: expose.backendProtocol,
         });
-        graph.certRequirements.names.push(expose.hostname);
 
         const pluginId = boundDeployPluginId(service);
         if (!pluginId) {
@@ -175,12 +190,32 @@ export function buildPlanStage(deps: PlanStageDeps): NamedStage {
       }
 
       graph.routes.sort((a, b) => a.serviceId.localeCompare(b.serviceId));
-      graph.certRequirements.names = [...new Set(graph.certRequirements.names)].sort();
+      // Certs: what the cert mode requires, and what each route is served
+      // with right now (preferred cert, else any valid covering cert, else
+      // Caddy's internal CA). The renewal job issues from the requirements.
+      const spec = desiredState.framework.spec as { domain?: string; certs?: { mode?: string } };
+      graph.certRequirements = deriveCertRequirements(spec.domain, spec.certs?.mode, graph.routes);
+      if (deps.requirementsHolder) deps.requirementsHolder.current = graph.certRequirements;
+      const now = deps.now?.() ?? new Date();
+      graph.routeCerts = selectRouteCerts(graph.routes, graph.certRequirements, deps.listStoredCerts?.() ?? [], now);
+      if (deps.requirementsHolder) {
+        deps.requirementsHolder.servedCertNames = [...new Set(graph.routeCerts.flatMap((r) => (r.certName ? [r.certName] : [])))];
+      }
+      flagCertDegradation(ctx, graph, roles.certIssuer, now);
 
       const proxyEngineId = roles.proxyEngine;
       if (proxyEngineId) {
-        const cert = deps.lookupCertPaths?.(WILDCARD_CERT_NAME);
-        const res = await deps.invokePlugin(proxyEngineId, "proxy.render", { routes: graph.routes, cert });
+        const tlsFor = new Map(graph.routeCerts.filter((r) => r.paths).map((r) => [r.serviceId, r.paths!]));
+        // `cert` (the catch-all's cert, and what a pre-0.2.0 proxy-caddy
+        // applies to every site): the wildcard if one is being served,
+        // else the most recently expiring served cert.
+        const catchAll = graph.routeCerts
+          .filter((r) => r.paths)
+          .sort((a, b) => Number(b.certName?.startsWith("wildcard.")) - Number(a.certName?.startsWith("wildcard.")) || Date.parse(b.notAfter!) - Date.parse(a.notAfter!))[0]?.paths;
+        const res = await deps.invokePlugin(proxyEngineId, "proxy.render", {
+          routes: graph.routes.map((r) => (tlsFor.has(r.serviceId) ? { ...r, tls: tlsFor.get(r.serviceId) } : r)),
+          ...(catchAll ? { cert: catchAll } : {}),
+        });
         if (!res.ok) {
           return {
             ok: false,
@@ -194,4 +229,19 @@ export function buildPlanStage(deps: PlanStageDeps): NamedStage {
       return { ok: true };
     },
   };
+}
+
+/** Framework-level cert health: routes with no trusted cert, served certs about to expire, or nothing able to issue at all. */
+function flagCertDegradation(ctx: ReconcileRunContext, graph: PlanGraph, certIssuerId: string | undefined, now: Date): void {
+  const problems: string[] = [];
+  if (graph.routes.length > 0 && !certIssuerId) problems.push("no cert issuer is bound, so no service can get a trusted certificate");
+  const internal = graph.routeCerts.filter((r) => r.source === "internal").map((r) => r.hostname);
+  if (certIssuerId && internal.length > 0) problems.push(`no trusted certificate yet for ${internal.join(", ")}`);
+  const expiring = graph.routeCerts.filter((r) => r.notAfter && Date.parse(r.notAfter) - now.getTime() < ESCALATE_WITHIN_DAYS * 86_400_000);
+  for (const r of expiring) problems.push(`the certificate serving ${r.hostname} (${r.certName}) expires ${r.notAfter}`);
+  for (const u of graph.certRequirements.unissuable) problems.push(`no certificate can be issued for ${u.hostname}: ${u.reason}`);
+  if (problems.length > 0) {
+    ctx.degraded = true;
+    ctx.degradedReason = { stage: "certs", message: problems.join("; ") };
+  }
 }

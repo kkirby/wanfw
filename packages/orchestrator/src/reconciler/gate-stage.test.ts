@@ -48,7 +48,7 @@ describe("GATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const validation = { jellyfin: { tier: "powerful" } };
 
@@ -67,7 +67,7 @@ describe("GATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: spec },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const validation = { jellyfin: { tier: "powerful" } };
     const stage = buildGateStage({ store }, holder);
@@ -92,7 +92,7 @@ describe("GATE stage", () => {
     const holder: GateSnapshotHolder = { services: new Map() };
     const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
     const spec = { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"] };
-    const planGraph: PlanGraph = { servicePlans: { jellyfin: spec }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraph: PlanGraph = { servicePlans: { jellyfin: spec }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     const validation = { jellyfin: { tier: "powerful" } };
     const stage = buildGateStage({ store }, holder);
 
@@ -112,7 +112,7 @@ describe("GATE stage", () => {
     const holder: GateSnapshotHolder = { services: new Map() };
     const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
     const specA = { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"], env: { TZ: "UTC" } };
-    const planGraphA: PlanGraph = { servicePlans: { jellyfin: specA }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraphA: PlanGraph = { servicePlans: { jellyfin: specA }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     const validation = { jellyfin: { tier: "powerful" } };
     const stage = buildGateStage({ store }, holder);
 
@@ -121,7 +121,7 @@ describe("GATE stage", () => {
     store.insertApproval({ projection_hash: hash, service_id: "jellyfin", human_rendering: "x", sig: "sig", approved_at: new Date().toISOString() });
 
     const specB = { ...specA, env: { TZ: "America/Chicago" } };
-    const planGraphB: PlanGraph = { servicePlans: { jellyfin: specB }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraphB: PlanGraph = { servicePlans: { jellyfin: specB }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     await stage.run({ desiredState, planGraph: planGraphB, validation } as unknown as ReconcileRunContext);
 
     expect(holder.services.get("jellyfin")?.approved).toBe(true); // still approved, no re-approval needed
@@ -132,7 +132,7 @@ describe("GATE stage", () => {
     const holder: GateSnapshotHolder = { services: new Map() };
     const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
     const specA = { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"] };
-    const planGraphA: PlanGraph = { servicePlans: { jellyfin: specA }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraphA: PlanGraph = { servicePlans: { jellyfin: specA }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     const validation = { jellyfin: { tier: "powerful" } };
     const stage = buildGateStage({ store }, holder);
 
@@ -141,7 +141,7 @@ describe("GATE stage", () => {
     store.insertApproval({ projection_hash: hash, service_id: "jellyfin", human_rendering: "x", sig: "sig", approved_at: new Date().toISOString() });
 
     const specB = { ...specA, image: "jellyfin/jellyfin:10.9.12" };
-    const planGraphB: PlanGraph = { servicePlans: { jellyfin: specB }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraphB: PlanGraph = { servicePlans: { jellyfin: specB }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     await stage.run({ desiredState, planGraph: planGraphB, validation } as unknown as ReconcileRunContext);
 
     expect(holder.services.get("jellyfin")?.approved).toBe(false); // new hash, not approved
@@ -151,7 +151,7 @@ describe("GATE stage", () => {
     const store = await makeStore();
     const holder: GateSnapshotHolder = { services: new Map() };
     const desiredState: DesiredState = { framework: frameworkDoc("all"), services: new Map(), pluginConfigs: new Map(), errors: [] };
-    const planGraph: PlanGraph = { servicePlans: { kavita: { image: "kavita/kavita:latest" } }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraph: PlanGraph = { servicePlans: { kavita: { image: "kavita/kavita:latest" } }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     const validation = { kavita: { tier: "baseline" } };
 
     const stage = buildGateStage({ store }, holder);
@@ -165,7 +165,7 @@ describe("GATE stage", () => {
     const store = await makeStore();
     const holder: GateSnapshotHolder = { services: new Map() };
     const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
-    const planGraph: PlanGraph = { servicePlans: { kavita: { image: "kavita/kavita:latest" } }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraph: PlanGraph = { servicePlans: { kavita: { image: "kavita/kavita:latest" } }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     const validation = { kavita: { tier: "baseline" } };
 
     const stage = buildGateStage({ store }, holder);
@@ -181,7 +181,7 @@ describe("GATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { evil: { image: "x", mounts: [{ type: "bind", source: "/var/run/docker.sock", target: "/var/run/docker.sock", readOnly: false }] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const validation = { evil: { tier: "powerful" } };
 
@@ -201,7 +201,7 @@ describe("GATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { evil: { image: "x", privileged: true, devices: ["/dev/mem", "/dev/sda1"] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const validation = { evil: { tier: "powerful" } };
 
@@ -221,7 +221,7 @@ describe("GATE stage", () => {
     const planGraph: PlanGraph = {
       servicePlans: { jellyfin: { image: "jellyfin/jellyfin:10.9.11", devices: ["/dev/dri/renderD128"] } },
       routes: [],
-      certRequirements: { mode: "internal-ca", names: [] },
+      certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [],
     };
     const validation = { jellyfin: { tier: "powerful" } };
 
@@ -235,7 +235,7 @@ describe("GATE stage", () => {
     const store = await makeStore();
     const holder: GateSnapshotHolder = { services: new Map() };
     const desiredState: DesiredState = { framework: frameworkDoc(), services: new Map(), pluginConfigs: new Map(), errors: [] };
-    const planGraph: PlanGraph = { servicePlans: { tier1: { image: "wanfw/tier1:dev" } }, routes: [], certRequirements: { mode: "internal-ca", names: [] } };
+    const planGraph: PlanGraph = { servicePlans: { tier1: { image: "wanfw/tier1:dev" } }, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] };
     const validation = { tier1: { tier: "baseline" } }; // classifier itself sees nothing powerful
 
     const stage = buildGateStage({ store }, holder);

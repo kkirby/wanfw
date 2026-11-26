@@ -8,6 +8,16 @@ import { ensureContainer, ensureNetwork, ensureVolume } from "../execute/ensure.
 import { buildObserveStage } from "./observe-stage.js";
 import type { DesiredState, LoadedDocument } from "../desired-state/index.js";
 import { recordServiceError, type ReconcileRunContext } from "./types.js";
+import type { RouteCert } from "../certs/routing.js";
+
+function planGraphWith(routeCerts: RouteCert[]) {
+  return {
+    servicePlans: {},
+    routes: [],
+    certRequirements: { mode: "per-service", modeChosen: true, certs: [], unissuable: [] },
+    routeCerts,
+  };
+}
 
 function frameworkDoc(): LoadedDocument {
   return {
@@ -176,68 +186,75 @@ describe("OBSERVE stage (T3.9)", () => {
     expect(doc.containerName).toBe("wanfw_kavita");
   });
 
-  it("projects certNotAfter from the wildcard cert's storedAt + 90 days when the service's hostname is covered", async () => {
+  it("shows the cert actually serving the service: preferred, its expiry, and that it's trusted", async () => {
     const store = await makeStore();
     const statusDir = await makeStatusDir();
     const docker = new FakeDockerClient();
     await ensureContainer(docker, "wanfw_kavita", { image: "kavita/kavita:latest" }, { service: "kavita", plan: "p0" });
-
-    const services = new Map([["kavita", serviceDoc("kavita")]]);
-    const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
-    const stage = buildObserveStage({
-      store,
-      docker,
-      statusDir,
-      readCertMeta: () => ({ storedAt: "2026-04-01T00:00:00.000Z", names: ["kavita.example.tld"] }),
-    });
-    await stage.run({ desiredState } as unknown as ReconcileRunContext);
-
-    const raw = await readFile(join(statusDir, "services", "kavita.json"), "utf8");
-    const doc = JSON.parse(raw);
-    // 2026-04-01 + 90 days
-    expect(doc.certNotAfter).toBe("2026-06-30T00:00:00.000Z");
-  });
-
-  it("does not project certNotAfter for a service whose hostname the current cert doesn't cover", async () => {
-    const store = await makeStore();
-    const statusDir = await makeStatusDir();
-    const docker = new FakeDockerClient();
-    await ensureContainer(docker, "wanfw_kavita", { image: "kavita/kavita:latest" }, { service: "kavita", plan: "p0" });
-
-    const services = new Map([["kavita", serviceDoc("kavita")]]);
-    const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
-    const stage = buildObserveStage({
-      store,
-      docker,
-      statusDir,
-      readCertMeta: () => ({ storedAt: "2026-04-01T00:00:00.000Z", names: ["other.example.tld"] }),
-    });
-    await stage.run({ desiredState } as unknown as ReconcileRunContext);
-
-    const raw = await readFile(join(statusDir, "services", "kavita.json"), "utf8");
-    expect(JSON.parse(raw).certNotAfter).toBeNull();
-  });
-
-  it("propagates a framework-wide renewal degradedReason as this service's own lastError when its hostname is covered", async () => {
-    const store = await makeStore();
-    const statusDir = await makeStatusDir();
-    const docker = new FakeDockerClient();
-    await ensureContainer(docker, "wanfw_kavita", { image: "kavita/kavita:latest" }, { service: "kavita", plan: "p0" });
+    await docker.startContainer(docker.containers.get("wanfw_kavita")!.id);
 
     const services = new Map([["kavita", serviceDoc("kavita")]]);
     const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
     const stage = buildObserveStage({ store, docker, statusDir });
-    const ctx = {
-      desiredState,
-      planGraph: { servicePlans: {}, routes: [], certRequirements: { mode: "internal-ca", names: ["kavita.example.tld"] } },
-      degradedReason: { stage: "renewal", message: "cert 'wildcard' has fewer than 7 days remaining; last renewal attempt failed: rate limited" },
-    } as unknown as ReconcileRunContext;
-    await stage.run(ctx);
+    const routeCerts: RouteCert[] = [
+      { serviceId: "kavita", hostname: "kavita.example.tld", preferred: "svc-kavita", source: "preferred", certName: "svc-kavita", notAfter: "2027-06-30T00:00:00.000Z" },
+    ];
+    await stage.run({ desiredState, planGraph: planGraphWith(routeCerts) } as unknown as ReconcileRunContext);
 
-    const raw = await readFile(join(statusDir, "services", "kavita.json"), "utf8");
-    const doc = JSON.parse(raw);
-    expect(doc.lastError?.message).toContain("rate limited");
+    const doc = JSON.parse(await readFile(join(statusDir, "services", "kavita.json"), "utf8"));
+    expect(doc.phase).toBe("live");
+    expect(doc.certNotAfter).toBe("2027-06-30T00:00:00.000Z");
+    expect(doc.cert).toEqual({ source: "preferred", name: "svc-kavita", preferred: "svc-kavita", notAfter: "2027-06-30T00:00:00.000Z" });
   });
+
+
+  it("a service served only by Caddy's internal CA is degraded, with its own cert's issuance error", async () => {
+    const store = await makeStore();
+    const statusDir = await makeStatusDir();
+    const docker = new FakeDockerClient();
+    await ensureContainer(docker, "wanfw_kavita", { image: "kavita/kavita:latest" }, { service: "kavita", plan: "p0" });
+    await docker.startContainer(docker.containers.get("wanfw_kavita")!.id);
+
+    const services = new Map([["kavita", serviceDoc("kavita")]]);
+    const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
+    const stage = buildObserveStage({
+      store,
+      docker,
+      statusDir,
+      readRenewalState: (name) =>
+        name === "svc-kavita"
+          ? { consecutiveFailures: 2, lastAttemptAt: "2026-07-01T00:00:00Z", lastError: { code: "invoke_error", message: "rate limited" } }
+          : { consecutiveFailures: 0 },
+    });
+    const routeCerts: RouteCert[] = [{ serviceId: "kavita", hostname: "kavita.example.tld", preferred: "svc-kavita", source: "internal" }];
+    await stage.run({ desiredState, planGraph: planGraphWith(routeCerts) } as unknown as ReconcileRunContext);
+
+    const doc = JSON.parse(await readFile(join(statusDir, "services", "kavita.json"), "utf8"));
+    expect(doc.phase).toBe("degraded");
+    expect(doc.certNotAfter).toBeNull();
+    expect(doc.lastError).toEqual({ stage: "certs", message: "no trusted certificate yet -- issuing svc-kavita failed: rate limited" });
+  });
+
+
+  it("a service served by a fallback cert (e.g. the old combined cert, mid-migration) stays live", async () => {
+    const store = await makeStore();
+    const statusDir = await makeStatusDir();
+    const docker = new FakeDockerClient();
+    await ensureContainer(docker, "wanfw_kavita", { image: "kavita/kavita:latest" }, { service: "kavita", plan: "p0" });
+    await docker.startContainer(docker.containers.get("wanfw_kavita")!.id);
+
+    const services = new Map([["kavita", serviceDoc("kavita")]]);
+    const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
+    const routeCerts: RouteCert[] = [
+      { serviceId: "kavita", hostname: "kavita.example.tld", preferred: "svc-kavita", source: "fallback", certName: "wildcard", notAfter: "2026-12-01T00:00:00.000Z" },
+    ];
+    await buildObserveStage({ store, docker, statusDir }).run({ desiredState, planGraph: planGraphWith(routeCerts) } as unknown as ReconcileRunContext);
+
+    const doc = JSON.parse(await readFile(join(statusDir, "services", "kavita.json"), "utf8"));
+    expect(doc.phase).toBe("live");
+    expect(doc.cert).toMatchObject({ source: "fallback", name: "wildcard", preferred: "svc-kavita" });
+  });
+
 
   it("does not propagate a renewal degradedReason to a service whose hostname isn't among the required names", async () => {
     const store = await makeStore();
@@ -250,7 +267,7 @@ describe("OBSERVE stage (T3.9)", () => {
     const stage = buildObserveStage({ store, docker, statusDir });
     const ctx = {
       desiredState,
-      planGraph: { servicePlans: {}, routes: [], certRequirements: { mode: "internal-ca", names: ["other.example.tld"] } },
+      planGraph: { servicePlans: {}, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] },
       degradedReason: { stage: "renewal", message: "cert 'wildcard' has fewer than 7 days remaining" },
     } as unknown as ReconcileRunContext;
     await stage.run(ctx);
@@ -270,7 +287,7 @@ describe("OBSERVE stage (T3.9)", () => {
     const stage = buildObserveStage({ store, docker, statusDir });
     const ctx = {
       desiredState,
-      planGraph: { servicePlans: {}, routes: [], certRequirements: { mode: "internal-ca", names: ["kavita.example.tld"] } },
+      planGraph: { servicePlans: {}, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [] },
       degradedReason: { stage: "plan", plugin: "network-macvlan", message: "unrelated plan-stage problem" },
     } as unknown as ReconcileRunContext;
     await stage.run(ctx);

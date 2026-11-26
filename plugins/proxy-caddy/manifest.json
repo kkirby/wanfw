@@ -1,9 +1,11 @@
 {
   "manifestVersion": 1,
   "id": "proxy-caddy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "frameworkApi": "^1.0.0",
-  "types": ["proxy-engine"],
+  "types": [
+    "proxy-engine"
+  ],
   "entrypoint": "main.js",
   "runtime": "node22",
   "capabilities": []

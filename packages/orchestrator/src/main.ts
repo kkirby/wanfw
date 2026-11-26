@@ -23,13 +23,16 @@ import {
   buildGateStage,
   buildExecuteStage,
   buildObserveStage,
-  buildRenewalStage,
   buildRealPluginInvoker,
   type GateSnapshotHolder,
   type FrameworkRolesHolder,
 } from "./reconciler/index.js";
 import { buildRealDockerClient } from "./execute/index.js";
-import { currentCertPaths, listCerts, readRenewalState, writeRenewalState } from "./certs/store.js";
+import { listCerts, listStoredCertSummaries, readRenewalState, removeCert, writeRenewalState } from "./certs/store.js";
+import { RenewalJob } from "./renewal/job.js";
+import { cleanupChallengeRecords } from "./host-api/challenge-cleanup.js";
+import { createKeyedMutex } from "./host-api/dispatcher.js";
+import type { CertRequirementsHolder } from "./reconciler/plan-stage.js";
 import { writePluginStatus } from "./status/plugin-status.js";
 import { inFlightInvocations } from "./trust/in-flight.js";
 import { adoptRunningProxyAddress } from "./execute/exposure.js";
@@ -149,6 +152,32 @@ try {
   log.warn("could not check the running proxy's exposure address", { component: "exposure", error: (err as Error).message });
 }
 const rolesHolder: FrameworkRolesHolder = { roles: {} };
+const certRequirementsHolder: CertRequirementsHolder = {};
+let lastRequirementsKey = "";
+/** One per-zone lock for every whole-zone DNS write (the host API's DNS broker and the challenge cleanup). */
+const zoneLock = createKeyedMutex();
+
+// Cert issuance/renewal runs as its own job (renewal/job.ts), not a stage:
+// an ACME order can take minutes and used to hold every reconcile behind it.
+const renewalJob = new RenewalJob({
+  invokePlugin: pluginInvoker,
+  rolesHolder,
+  requirementsHolder: certRequirementsHolder,
+  readCertMeta: (name) => {
+    const meta = listCerts(paths.certsDir).find((c) => c.name === name)?.meta;
+    return meta ? { storedAt: meta.storedAt, names: meta.names, ...(meta.notAfter ? { notAfter: meta.notAfter } : {}) } : undefined;
+  },
+  listCertNames: () => listCerts(paths.certsDir).map((c) => c.name),
+  readRenewalState: (name) => readRenewalState(paths.certsDir, name),
+  writeRenewalState: (name, state) => writeRenewalState(paths.certsDir, name, state),
+  removeCert: (name) => removeCert(paths.certsDir, name),
+  onCertIssued: () => void reconcileEngine.trigger("cert-issued"),
+  cleanupChallengeRecords: (since) => cleanupChallengeRecords({ store: stateStore, pluginInvoker, rolesHolder, zoneLock }, since),
+  log,
+  // Default 2 minutes between automatic issuance attempts (ACME rate limits);
+  // the Pebble test overlay shortens it.
+  minSpacingMs: Number(process.env.WANFW_CERT_MIN_SPACING_MS) || 120_000,
+});
 
 // Reconcile engine (T3.4-T3.9): level-triggered, single-flight, coalescing.
 // Every stage is real now (T3.1/T3.3/T3.5-T3.9) -- load, resolve, plan,
@@ -157,18 +186,7 @@ const reconcileEngine = new ReconcileEngine({
   stages: [
     buildLoadStage({ desiredDir: paths.desiredDir, bundlesDir: paths.bundlesDir, store: stateStore, rolesHolder, log }),
     buildResolveStage({ desiredDir: paths.desiredDir, bundlesDir: paths.bundlesDir, store: stateStore }),
-    buildPlanStage({ invokePlugin: pluginInvoker, lookupCertPaths: (name) => currentCertPaths(paths.certsDir, name) }),
-    buildRenewalStage({
-      invokePlugin: pluginInvoker,
-      rolesHolder,
-      readRenewalState: (name) => readRenewalState(paths.certsDir, name),
-      writeRenewalState: (name, state) => writeRenewalState(paths.certsDir, name, state),
-      readCertMeta: (name) => {
-        const entry = listCerts(paths.certsDir).find((c) => c.name === name);
-        return entry?.meta ? { storedAt: entry.meta.storedAt, names: entry.meta.names } : undefined;
-      },
-      onCertChange: () => void reconcileEngine.trigger("cert-renewed"),
-    }),
+    buildPlanStage({ invokePlugin: pluginInvoker, listStoredCerts: () => listStoredCertSummaries(paths.certsDir), requirementsHolder: certRequirementsHolder }),
     buildValidateStage({ store: stateStore }),
     buildGateStage({ store: stateStore }, gateSnapshotHolder),
     buildExecuteStage({
@@ -184,13 +202,11 @@ const reconcileEngine = new ReconcileEngine({
       statusDir: paths.statusDir,
       hostLanIp: process.env.WANFW_HOST_LAN_IP || undefined,
       gateSnapshotHolder,
-      readCertMeta: (name) => {
-        const entry = listCerts(paths.certsDir).find((c) => c.name === name);
-        return entry?.meta ? { storedAt: entry.meta.storedAt, names: entry.meta.names } : undefined;
-      },
+      readRenewalState: (name) => readRenewalState(paths.certsDir, name),
     }),
   ],
   log,
+  degradationSources: [() => renewalJob.degradedReason()],
   onOutcome: (outcome) => {
     const succeeded = outcome.phase === "live" || outcome.phase === "degraded";
     heartbeatState.current = {
@@ -205,6 +221,11 @@ const reconcileEngine = new ReconcileEngine({
       serviceErrorCount: outcome.serviceErrors.length,
       stageDurationsMs: outcome.stageDurationsMs,
     };
+    const requirementsKey = JSON.stringify(certRequirementsHolder.current?.certs.map((c) => [c.certName, c.names]) ?? []);
+    if (requirementsKey !== lastRequirementsKey) {
+      lastRequirementsKey = requirementsKey;
+      void renewalJob.kick("requirements-changed");
+    }
     try {
       stateStore.pruneJournal(JOURNAL_KEEP_ROWS);
     } catch (err) {
@@ -228,7 +249,7 @@ const statusServer: Server = listenOnUnixSocket(
     probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
     onNudge: () => void reconcileEngine.trigger("nudge"),
     recentRuns: (limit) => reconcileEngine.recentOutcomes(limit),
-    onCertForceRetry: () => void reconcileEngine.trigger("cert-force-retry"),
+    onCertForceRetry: () => void renewalJob.kick("force-retry", { bypassSpacing: true }),
   }),
   paths.statusSocketPath,
   0o660,
@@ -260,6 +281,7 @@ const adminServer: Server = listenOnUnixSocket(
     dockerSocketPath: paths.dockerSocketPath ?? "/var/run/docker.sock",
     probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
     builtinsDir: paths.builtinsDir,
+    onCertRenewRequested: () => void renewalJob.kick("cert-renew", { bypassSpacing: true }),
   }),
   paths.adminSocketPath,
   0o600,
@@ -278,6 +300,7 @@ const hostApiDispatch = buildHostApiDispatcher({
   probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
   writePluginStatus: (doc) => writePluginStatus(paths.statusDir, doc),
   inFlight: inFlightInvocations,
+  zoneLock,
 });
 let markPluginhostConnected: () => void = () => {};
 const pluginhostConnected = new Promise<void>((resolve) => (markPluginhostConnected = resolve));
@@ -329,10 +352,16 @@ await reconcileEngine.trigger("boot");
 // conditions like cert renewal windows.
 const timerTrigger = setInterval(() => void reconcileEngine.trigger("timer"), 60_000);
 
+// Cert issuance/renewal: first pass right after the boot reconcile (so the
+// requirements exist), then every 60s.
+renewalJob.start();
+void renewalJob.kick("boot");
+
 function shutdown(signal: string): void {
   log.info("shutting down", { signal });
   heartbeat.stop();
   clearInterval(timerTrigger);
+  renewalJob.stop();
   void desiredStateWatcher.stop();
   statusServer.close();
   adminServer.close();

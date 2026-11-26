@@ -122,4 +122,21 @@ describe("proxy-caddy plugin (§8.4/§8.5)", () => {
     `);
     expect(result.content).not.toContain("tls internal");
   });
+
+  it("serves each route with its own cert when given one, falling back to the default cert, then tls internal", () => {
+    const result = renderTask({
+      routes: [
+        { serviceId: "a", hostname: "a.example.tld", backendPort: 80, backendProtocol: "http", tls: { certPath: "/c/svc-a.pem", keyPath: "/c/svc-a.key" } },
+        { serviceId: "b", hostname: "b.example.tld", backendPort: 80, backendProtocol: "http" },
+      ],
+      cert: { certPath: "/c/wild.pem", keyPath: "/c/wild.key" },
+    });
+    const blocks = result.content.split("\n\n");
+    expect(blocks.find((b) => b.startsWith("a.example.tld"))).toContain("tls /c/svc-a.pem /c/svc-a.key");
+    expect(blocks.find((b) => b.startsWith("b.example.tld"))).toContain("tls /c/wild.pem /c/wild.key");
+    expect(blocks.find((b) => b.startsWith(":443"))).toContain("tls /c/wild.pem /c/wild.key");
+
+    const noDefault = renderTask({ routes: [{ serviceId: "b", hostname: "b.example.tld", backendPort: 80, backendProtocol: "http" }] });
+    expect(noDefault.content).toContain("b.example.tld {\n\ttls internal");
+  });
 });

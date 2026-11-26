@@ -47,7 +47,9 @@ function siteBlock(route: RouteEntry, cert: CertPaths | undefined): string {
  * Only the :443 block gets a `tls` directive; :80 just 404s in plain HTTP.
  */
 export function renderTask(input: RenderInput): RenderOutput {
-  const siteBlocks = input.routes.map((route) => siteBlock(route, input.cert));
+  // Each route is served with its own cert when the orchestrator picked one
+  // (per-service or wildcard cert mode), else the default cert.
+  const siteBlocks = input.routes.map((route) => siteBlock(route, route.tls ?? input.cert));
   const catchAll443 = [":443 {", tlsDirective(input.cert), `\trespond 404`, `}`].join("\n");
   const catchAll80 = [":80 {", `\trespond 404`, `}`].join("\n");
 

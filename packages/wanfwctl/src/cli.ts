@@ -3,6 +3,7 @@ import { adminRequest, AdminSocketUnreachableError } from "./admin-client.js";
 import { EXIT_CODES } from "./exit-codes.js";
 import { runInit } from "./init.js";
 import { formatStatus, type StatusBody } from "./format-status.js";
+import { formatCertList, type CertListBody } from "./format-certs.js";
 
 export interface CliDeps {
   adminSocketPath: string;
@@ -408,10 +409,20 @@ export function buildProgram(deps: CliDeps): Command {
 
   cert
     .command("list")
-    .description("List stored certs, their generations, and metadata")
-    .action(async () => {
+    .description("List stored certs: names, expiry, and renewal status")
+    .option("--json", "print the raw document")
+    .action(async (opts: { json?: boolean }) => {
       await withAdminRequest(deps, "GET", "/certs", undefined, (body) => {
-        deps.stdout(JSON.stringify(body, null, 2));
+        deps.stdout(opts.json ? JSON.stringify(body, null, 2) : formatCertList(body as CertListBody));
+      });
+    });
+
+  cert
+    .command("renew <name>")
+    .description("Retry a cert's issuance now (clears its failure backoff); never re-issues a healthy cert early")
+    .action(async (name: string) => {
+      await withAdminRequest(deps, "POST", `/certs/${encodeURIComponent(name)}/renew`, undefined, () => {
+        deps.stdout(`retrying ${name} -- watch \`wanfwctl cert list\``);
       });
     });
 
@@ -459,15 +470,16 @@ export function buildProgram(deps: CliDeps): Command {
 
   config
     .command("set <key> <value>")
-    .description("Set a config knob. Supported keys: strictApprovals=<powerful|all>")
+    .description("Set a config knob. Supported keys: strictApprovals=<powerful|all>, certs.mode=<per-service|wildcard>")
     .action(async (key: string, value: string) => {
-      if (key !== "strictApprovals") {
-        deps.stderr(`error: unknown config key '${key}' (supported: strictApprovals)`);
+      const allowed: Record<string, string[]> = { strictApprovals: ["powerful", "all"], "certs.mode": ["per-service", "wildcard"] };
+      if (!allowed[key]) {
+        deps.stderr(`error: unknown config key '${key}' (supported: ${Object.keys(allowed).join(", ")})`);
         process.exitCode = EXIT_CODES.usage;
         return;
       }
-      if (value !== "powerful" && value !== "all") {
-        deps.stderr("error: strictApprovals must be 'powerful' or 'all'");
+      if (!allowed[key]!.includes(value)) {
+        deps.stderr(`error: ${key} must be ${allowed[key]!.map((v) => `'${v}'`).join(" or ")}`);
         process.exitCode = EXIT_CODES.usage;
         return;
       }
@@ -478,9 +490,16 @@ export function buildProgram(deps: CliDeps): Command {
         process.exitCode = EXIT_CODES.usage;
         return;
       }
-      const updated = { ...framework, spec: { ...framework.spec, strictApprovals: value } };
+      const spec = framework.spec ?? {};
+      const updated =
+        key === "certs.mode"
+          ? { ...framework, spec: { ...spec, certs: { ...((spec.certs as Record<string, unknown> | undefined) ?? {}), mode: value } } }
+          : { ...framework, spec: { ...spec, [key]: value } };
       await withAdminRequest(deps, "POST", "/framework", updated, () => {
-        deps.stdout(`strictApprovals set to '${value}'`);
+        deps.stdout(`${key} set to '${value}'`);
+        if (key === "certs.mode") {
+          deps.stdout("New certificates are issued one at a time over the next minutes; existing ones keep serving each route until its replacement is ready.");
+        }
       });
     });
 

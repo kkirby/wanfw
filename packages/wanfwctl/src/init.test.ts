@@ -105,7 +105,7 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "example.tld", // domain
-      "ops@example.tld", // acmeEmail
+      "ops@example.tld", "", // acmeEmail
       "myuser", // api-user
       "myusername", // username
       "mykey", // api-key
@@ -163,7 +163,7 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "example.tld",
-      "ops@example.tld",
+      "ops@example.tld", "",
       "myuser",
       "myusername",
       "mykey",
@@ -191,7 +191,7 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "example.tld",
-      "ops@example.tld",
+      "ops@example.tld", "",
       "myuser",
       "myusername",
       "mykey",
@@ -219,7 +219,7 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "example.tld",
-      "ops@example.tld",
+      "ops@example.tld", "",
       "myuser",
       "myusername",
       "mykey",
@@ -250,7 +250,7 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "example.tld",
-      "ops@example.tld",
+      "ops@example.tld", "",
       "myuser",
       "myusername",
       "mykey",
@@ -289,7 +289,7 @@ describe("runInit (T5.3 wizard)", () => {
   it("prints a review listing all three sections before committing anything", async () => {
     const { socketPath, statusDir } = await bootFakeAdmin();
     const out = captureOutput();
-    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "myuser", "myusername", "mykey", "n"]);
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "myuser", "myusername", "mykey", "n"]);
     await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
 
     expect(out.lines.some((l) => l.includes("--- Review ---"))).toBe(true);
@@ -303,14 +303,14 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "typo.tld",
-      "ops@example.tld",
+      "ops@example.tld", "",
       "myuser",
       "myusername",
       "mykey",
       "n", // use macvlan? no
       "1", // jump back to fix the domain
       "example.tld", // corrected domain
-      "ops@example.tld", // acmeEmail (re-asked, same answer)
+      "ops@example.tld", "", // acmeEmail (re-asked, same answer)
       "", // Proceed? -> confirm
     ]);
 
@@ -339,6 +339,7 @@ describe("runInit (T5.3 wizard)", () => {
       "y", // edit the existing framework doc?
       "", // domain -> keep default (example.tld)
       "", // acmeEmail -> keep default
+      "", // cert mode -> keep default
       "", // api-user -> keep current (already set)
       "", // username -> keep current
       "", // api-key -> keep current
@@ -376,6 +377,7 @@ describe("runInit (T5.3 wizard)", () => {
       "y", // edit?
       "", // domain -> keep
       "", // acmeEmail -> keep
+      "", // cert mode -> keep default
       "", // api-user -> keep current
       "", // username -> keep current
       "", // api-key -> blank, but not keep-able (never set) -> re-prompted
@@ -399,7 +401,7 @@ describe("runInit (T5.3 wizard)", () => {
     const out = captureOutput();
     const prompt = scriptedPrompt([
       "example.tld",
-      "ops@example.tld",
+      "ops@example.tld", "",
       "myuser",
       "myusername",
       "mykey",
@@ -437,7 +439,7 @@ describe("runInit (T5.3 wizard)", () => {
   it("still succeeds and prints a fallback message when WAN IP detection fails", async () => {
     const { socketPath, statusDir } = await bootFakeAdmin({ wanIp: null });
     const out = captureOutput();
-    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "u", "un", "k", "n"]);
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "u", "un", "k", "n"]);
     const code = await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
     expect(code).toBe(0);
     expect(out.lines.some((l) => l.includes("could not detect WAN IP"))).toBe(true);
@@ -446,7 +448,7 @@ describe("runInit (T5.3 wizard)", () => {
   it("reports the initial reconcile's real error instead of claiming the proxy is up", async () => {
     const { socketPath, statusDir } = await bootFakeAdmin({ statusOk: "error", lastError: { stage: "plan", message: "pluginhost unreachable" } });
     const out = captureOutput();
-    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "u", "un", "k", "n"]);
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "u", "un", "k", "n"]);
     await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
     expect(out.lines.some((l) => l.includes("proxy is up"))).toBe(false);
     expect(out.lines.some((l) => l.includes("FAILED") && l.includes("plan: pluginhost unreachable"))).toBe(true);
@@ -457,11 +459,23 @@ describe("runInit (T5.3 wizard)", () => {
       exposure: { forwardInstructions: ["WAN:443 -> 192.168.1.240:443", "WAN:80 -> 192.168.1.240:80"] },
     });
     const out = captureOutput();
-    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "myuser", "myusername", "mykey", "y", "n", "eth0", "192.168.1.240/29", "192.168.1.1"]);
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "", "myuser", "myusername", "mykey", "y", "n", "eth0", "192.168.1.240/29", "192.168.1.1"]);
     const code = await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
     expect(code).toBe(0);
     const text = out.lines.join("\n");
     expect(text).toMatch(/Forward on your router: WAN:443 -> 192\.168\.1\.240:443, WAN:80 -> 192\.168\.1\.240:80/);
     expect(text).not.toMatch(/plugin invoke network-macvlan/);
+  });
+
+  it("asks for the cert mode, explains the trade-off, and writes it to the framework doc", async () => {
+    const { socketPath, statusDir, calls } = await bootFakeAdmin();
+    const out = captureOutput();
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "y", "u", "un", "k", "n"]);
+    expect(await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} })).toBe(0);
+    const text = out.lines.join("\n");
+    expect(text).toMatch(/Certificate\s+Transparency logs/);
+    expect(text).toMatch(/Certificates: one wildcard \(\*\.example\.tld\)/);
+    const spec = (calls.find((c) => c.path === "/framework")!.body as { spec: { certs?: { mode?: string } } }).spec;
+    expect(spec.certs).toEqual({ mode: "wildcard" });
   });
 });

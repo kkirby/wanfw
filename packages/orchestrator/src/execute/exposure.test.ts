@@ -238,7 +238,7 @@ describe("macvlan exposure: the proxy's real, stable, visible address", () => {
         pluginConfigs: new Map(),
         errors: [],
       };
-      const planGraph: PlanGraph = { servicePlans: {}, routes: [], certRequirements: { mode: "internal-ca", names: [] }, networkPlan: macvlanPlan(planned) };
+      const planGraph: PlanGraph = { servicePlans: {}, routes: [], certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] }, routeCerts: [], networkPlan: macvlanPlan(planned) };
       const result = await stage.run({ desiredState, planGraph } as unknown as ReconcileRunContext);
       expect(result).toEqual({ ok: true });
 

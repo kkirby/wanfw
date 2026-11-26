@@ -7,8 +7,8 @@ import type { NamedStage, ReconcileRunContext, ServiceError, StageError, StageRe
 import type { GatedService } from "./gate-stage.js";
 import type { DockerClient } from "../execute/docker-client.js";
 import type { PlanGraph } from "./plan-stage.js";
-import { WILDCARD_CERT_NAME } from "./plan-stage.js";
-import { CERT_LIFETIME_DAYS } from "../renewal/scheduler.js";
+import type { RouteCert } from "../certs/routing.js";
+import type { RenewalState } from "../renewal/scheduler.js";
 import { gcPluginStatuses } from "../status/plugin-status.js";
 import { readTombstones, shouldRemoveOrphanVolume } from "../desired-state/tombstones.js";
 import { observeExposure, writeExposureStatus } from "../execute/exposure.js";
@@ -19,7 +19,8 @@ export interface ObserveStageDeps {
   docker: DockerClient;
   statusDir: string;
   /** meta.storedAt / meta.names of the wildcard cert's current generation, or undefined if it's never been stored -- same shape/source RENEWAL already reads (T4.6). Optional so existing callers/tests that don't care about cert status keep working unchanged. */
-  readCertMeta?: (certName: string) => { storedAt: string; names: string[] } | undefined;
+  /** Renewal bookkeeping per cert, so a service shows its own cert's issuance error. */
+  readRenewalState?: (certName: string) => RenewalState;
   /** This host's LAN IP, when the installer provided it (WANFW_HOST_LAN_IP), for bridge-mode forward instructions. */
   hostLanIp?: string;
   /** wanfw_desired, for delete-with-volumes tombstones written by tier1. */
@@ -28,17 +29,17 @@ export interface ObserveStageDeps {
   gateSnapshotHolder?: { services: Map<string, GatedService> };
 }
 
-/** Projects a service's cert-expiry field from the stored generation's `storedAt` plus the fixed 90-day Let's Encrypt lifetime (renewal/scheduler.ts's own documented assumption) -- not parsed from the certificate's real X.509 notAfter, since this codebase deliberately has no DER parser. Returns null when no cert covers this service's hostname yet. */
-function projectCertNotAfter(hostname: string | undefined, meta: { storedAt: string; names: string[] } | undefined): string | null {
-  if (!hostname || !meta || !meta.names.includes(hostname)) return null;
-  return new Date(new Date(meta.storedAt).getTime() + CERT_LIFETIME_DAYS * 24 * 3600_000).toISOString();
-}
-
-/** A framework-wide renewal degradation (ctx.degradedReason from RENEWAL, T4.6) is surfaced as this service's own lastError only when the service's hostname is actually among the names the failing cert covers -- an unrelated service shouldn't show a scary error for a cert it doesn't need. */
-function renewalErrorFor(hostname: string | undefined, degradedReason: StageError | undefined, certNames: string[] | undefined): StageError | undefined {
-  if (!hostname || !degradedReason || degradedReason.stage !== "renewal") return undefined;
-  if (certNames && !certNames.includes(hostname)) return undefined;
-  return degradedReason;
+/** What a service's route is served with, and how its own cert's issuance is going. */
+export interface ServiceCertStatus {
+  /** The cert actually serving the route (absent: Caddy's internal CA, which browsers don't trust). */
+  name?: string;
+  source: RouteCert["source"];
+  /** The cert this service is meant to be served by under the current cert mode. */
+  preferred?: string;
+  notAfter?: string;
+  /** The preferred cert's last issuance failure, while it's failing. */
+  renewalError?: string;
+  nextAttemptAt?: string;
 }
 
 export type ServicePhase = "pending" | "reconciling" | "live" | "degraded" | "pending-approval" | "error";
@@ -62,6 +63,7 @@ export interface ServiceStatusDoc {
   /** The managed container's real name (e.g. `wanfw_<id>`), so tier1's logs/stats calls never guess the naming convention. Absent until a container exists. */
   containerName?: string;
   container?: ServiceContainerSummary;
+  cert?: ServiceCertStatus;
   lastError?: StageError;
   needsPersist?: { toVersion: number };
   observedAt: string;
@@ -185,9 +187,7 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
       // Status documents (§13): one per desired service (including ones whose
       // document failed to load -- they show that error rather than vanishing).
       const remainingContainers = await deps.docker.listManagedContainers();
-      const certMeta = deps.readCertMeta?.(WILDCARD_CERT_NAME);
-      const requiredCertNames = (ctx.planGraph as PlanGraph | undefined)?.certRequirements.names;
-      const degradedReason = ctx.degradedReason as StageError | undefined;
+      const routeCerts = (ctx.planGraph as PlanGraph | undefined)?.routeCerts;
       const failures = (ctx.serviceErrors as Map<string, ServiceError> | undefined) ?? new Map<string, ServiceError>();
       const observedAt = new Date().toISOString();
       const docs = [...desiredState.services.entries()].map(([id, doc]) => [id, doc] as const);
@@ -217,16 +217,32 @@ export function buildObserveStage(deps: ObserveStageDeps): NamedStage {
         // convention), so a renewal problem is only this service's own
         // lastError when its hostname is actually among the names that
         // cert is required to (or does) cover.
-        const renewalError = renewalErrorFor(hostname, degradedReason, requiredCertNames ?? certMeta?.names);
+        const routeCert = routeCerts?.find((r) => r.serviceId === serviceId);
+        const renewal = routeCert?.preferred ? deps.readRenewalState?.(routeCert.preferred) : undefined;
+        const cert: ServiceCertStatus | undefined = routeCert
+          ? {
+              source: routeCert.source,
+              ...(routeCert.certName ? { name: routeCert.certName } : {}),
+              ...(routeCert.preferred ? { preferred: routeCert.preferred } : {}),
+              ...(routeCert.notAfter ? { notAfter: routeCert.notAfter } : {}),
+              ...(renewal && renewal.consecutiveFailures > 0 && renewal.lastError ? { renewalError: renewal.lastError.message } : {}),
+              ...(renewal?.nextAttemptAt ? { nextAttemptAt: renewal.nextAttemptAt } : {}),
+            }
+          : undefined;
+        const certProblem: StageError | undefined =
+          cert?.source === "internal"
+            ? { stage: "certs", message: `no trusted certificate yet${cert.renewalError ? ` -- issuing ${cert.preferred} failed: ${cert.renewalError}` : ""}` }
+            : undefined;
         const lastError =
-          serviceError ?? (containerProblem ? { stage: "container", message: containerProblem } : undefined) ?? renewalError;
-        // Running, but its cert is in trouble: degraded, not "live".
-        const effectivePhase: ServicePhase = phase === "live" && renewalError ? "degraded" : phase;
+          serviceError ?? (containerProblem ? { stage: "container", message: containerProblem } : undefined) ?? certProblem;
+        // Running, but browsers won't trust it yet: degraded, not "live".
+        const effectivePhase: ServicePhase = phase === "live" && certProblem ? "degraded" : phase;
         const statusDoc: ServiceStatusDoc = {
           serviceId,
           phase: effectivePhase,
           endpoints: hostname ? [hostname] : [],
-          certNotAfter: projectCertNotAfter(hostname, certMeta),
+          certNotAfter: cert?.notAfter ?? null,
+          ...(cert ? { cert } : {}),
           ...(container ? { containerName: container.name, container } : {}),
           ...(lastError ? { lastError } : {}),
           ...(doc?.needsPersist ? { needsPersist: doc.needsPersist } : {}),

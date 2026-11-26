@@ -23,6 +23,29 @@ export interface DoctorDeps {
   /** Built-in bundle hashes (id -> sha256, test-only built-ins excluded) in the orchestrator's own image and in the pluginhost's, for the built-in consistency check. */
   orchestratorBuiltinShas?: () => Promise<Record<string, string>>;
   pluginhostBuiltinShas?: () => Promise<Record<string, string>>;
+  /** Stored certs with their renewal state, for the `certs` check. */
+  listCerts?: () => Array<{ name: string; currentGeneration: number; meta?: { notAfter?: string }; renewal: { consecutiveFailures: number; lastError?: { message: string }; unreferencedSince?: string } }>;
+}
+
+export function certsCheck(deps: DoctorDeps, framework: { spec?: { certs?: { mode?: string } } }): DoctorCheck {
+  const mode = framework.spec?.certs?.mode;
+  const certs = deps.listCerts?.() ?? [];
+  const failing = certs.filter((c) => c.renewal.consecutiveFailures > 0 && !c.renewal.unreferencedSince);
+  if (failing.length > 0) {
+    return {
+      name: "certs",
+      status: "warn",
+      message: `${failing.length} certificate(s) failing to issue/renew: ${failing.map((c) => `${c.name} (${c.renewal.lastError?.message ?? "unknown error"})`).join("; ")} -- retry with \`wanfwctl cert renew <name>\` once fixed`,
+    };
+  }
+  if (mode !== "per-service" && mode !== "wildcard") {
+    return {
+      name: "certs",
+      status: "info",
+      message: "no cert mode chosen, so wanfw issues one certificate per service. To use one *.<domain> wildcard instead: wanfwctl config set certs.mode wildcard",
+    };
+  }
+  return { name: "certs", status: "pass", message: `cert mode ${mode}; ${certs.filter((c) => c.currentGeneration > 0).length} certificate(s) stored, none failing` };
 }
 
 /**
@@ -114,6 +137,9 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
   const roles = framework.spec?.roles ?? {};
   const networkProvider = roles.networkProvider;
   const dnsProvider = roles.dnsProvider;
+
+  // 2b. Certificates.
+  checks.push(certsCheck(deps, framework as { spec?: { certs?: { mode?: string } } }));
 
   // 3. Proxy container running.
   const docker = deps.docker;

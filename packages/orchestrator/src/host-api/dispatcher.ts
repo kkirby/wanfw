@@ -64,6 +64,8 @@ export interface HostApiDispatcherDeps {
   writePluginStatus?: (doc: PluginStatusDoc) => Promise<void>;
   /** When set, a host call is accepted only if its (invocationId, pluginId) is an invocation the orchestrator currently has in flight (see trust/in-flight.ts). main.ts always wires the real registry. */
   inFlight?: InFlightInvocations;
+  /** Shared per-zone lock for whole-zone DNS writes (main.ts shares it with the challenge-record cleanup). */
+  zoneLock?: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 /**
@@ -100,7 +102,7 @@ export interface HostApiDispatcherDeps {
 export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: unknown) => Promise<unknown> {
   const { store, log, secretsDir, certsDir, bundlesDir, rolesHolder, pluginInvoker } = deps;
   const pluginStatusValidators = compilePluginStatusValidators();
-  const withZoneLock = createKeyedMutex();
+  const withZoneLock = deps.zoneLock ?? createKeyedMutex();
 
   function decodedGrants(pluginId: string): DecodedGrant[] {
     return store.listGrants(pluginId).map((g) => ({ cap: g.cap, scope: JSON.parse(g.scope_json) as Record<string, unknown> }));
@@ -131,6 +133,12 @@ export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: un
     const result = await withZoneLock(zone.toLowerCase(), () => pluginInvoker(dnsProviderId, "dns.apply", { zone, action, record }));
     if (!result.ok) {
       throw new CapabilityError(`dns-provider '${dnsProviderId}' rejected the DNS change: ${result.error?.message ?? "unknown error"}`);
+    }
+    // Remember ACME challenge records until they're deleted, so an issuance
+    // killed before its own cleanup can be cleaned up after.
+    if (record.type.toUpperCase() === "TXT" && record.name.toLowerCase().startsWith("_acme-challenge")) {
+      if (action === "set") store.recordChallengeSet({ zone, name: record.name, value: record.value, pluginId });
+      else store.recordChallengeDeleted({ zone, name: record.name, value: record.value });
     }
     return result.result ?? {};
   }

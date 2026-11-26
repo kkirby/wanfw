@@ -378,6 +378,30 @@ export class StateStore {
     })();
   }
 
+  // -- dns challenge records (migration 5) ----------------------------------
+  recordChallengeSet(row: { zone: string; name: string; value: string; pluginId: string }): void {
+    this.db
+      .prepare(
+        `INSERT INTO dns_challenge_records (zone, name, value, plugin_id, set_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(zone, name, value) DO UPDATE SET set_at = excluded.set_at, plugin_id = excluded.plugin_id`,
+      )
+      .run(row.zone, row.name, row.value, row.pluginId, new Date().toISOString());
+  }
+
+  recordChallengeDeleted(row: { zone: string; name: string; value: string }): void {
+    this.db.prepare("DELETE FROM dns_challenge_records WHERE zone = ? AND name = ? AND value = ?").run(row.zone, row.name, row.value);
+  }
+
+  listChallengeRecords(): Array<{ zone: string; name: string; value: string; plugin_id: string; set_at: string }> {
+    return this.db.prepare("SELECT * FROM dns_challenge_records ORDER BY set_at").all() as Array<{
+      zone: string;
+      name: string;
+      value: string;
+      plugin_id: string;
+      set_at: string;
+    }>;
+  }
+
   /** The live allocation an owner holds in a range, if any. */
   getOwnerAllocation(rangeId: string, owner: string): IpamAllocationRow | undefined {
     return this.db

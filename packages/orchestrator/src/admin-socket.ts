@@ -21,7 +21,7 @@ import { publishComposedSchema } from "./composed-schema/index.js";
 import { canonicalApprovalPayload } from "./signing-key.js";
 import type { GateSnapshotHolder } from "./reconciler/index.js";
 import { putSecret, unsetSecret, listSecrets } from "./secrets/store.js";
-import { listCerts, rollbackCert } from "./certs/store.js";
+import { clearRenewalBackoff, listCerts, rollbackCert } from "./certs/store.js";
 import { validateEnvelope } from "./desired-state/index.js";
 import type { DockerClient } from "./execute/docker-client.js";
 import { runDoctorChecks } from "./doctor.js";
@@ -58,6 +58,8 @@ export interface AdminSocketDeps {
   docker?: DockerClient;
   dockerSocketPath?: string;
   probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
+  /** `wanfwctl cert renew <name>`: the renewal job is kicked so the retry happens now, not at the next 60s tick. */
+  onCertRenewRequested?: (name: string) => void;
   /** The orchestrator image's own built-in bundles. When present (every real deployment), `trust-builtins` trusts these bytes rather than the pluginhost's copy -- the same source boot-time built-in upgrades use. */
   builtinsDir?: string;
 }
@@ -236,6 +238,7 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
       store,
       docker: deps.docker,
       probeNetwork: deps.probeNetwork,
+      listCerts: () => listCerts(deps.certsDir),
       orchestratorBuiltinShas: deps.builtinsDir
         ? async () => productionShas(await readLocalBuiltins(deps.builtinsDir!))
         : undefined,
@@ -458,6 +461,17 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
     } catch (err) {
       return { status: 400, body: { error: "rollback-failed", message: (err as Error).message } };
     }
+  });
+
+  // Retry a cert's issuance now: clears its failure backoff and kicks the
+  // renewal job. Can't make a healthy, not-yet-due cert renew early.
+  router.register("POST", "/certs/:name/renew", async ({ params }) => {
+    const name = params.name;
+    if (!name) return { status: 400, body: { error: "usage", message: "name is required" } };
+    clearRenewalBackoff(deps.certsDir, name);
+    auditLog.append({ type: "cert.renew.requested", details: { name } });
+    deps.onCertRenewRequested?.(name);
+    return { status: 200, body: { name, requested: true } };
   });
 
   // -- framework document (T5.3, docs/t5.3-decisions.md) -------------------
