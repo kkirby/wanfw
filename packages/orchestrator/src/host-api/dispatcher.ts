@@ -11,6 +11,29 @@ import type { PluginInvoker } from "../reconciler/plan-stage.js";
 
 export class CapabilityError extends Error {}
 
+/**
+ * Serializes async work per key: each call runs only after every earlier
+ * call for the same key has settled (success or failure). Used to make the
+ * DNS broker's `dns.apply` forwarding one-at-a-time per zone -- providers
+ * like Namecheap only offer whole-zone replace (getHosts -> merge ->
+ * setHosts), so two overlapping applies on one zone would each read the
+ * same starting set and the second write would silently discard the
+ * first's record.
+ */
+export function createKeyedMutex(): <T>(key: string, fn: () => Promise<T>) => Promise<T> {
+  const tails = new Map<string, Promise<unknown>>();
+  return <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = tails.get(key) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.catch(() => undefined);
+    tails.set(key, tail);
+    void tail.then(() => {
+      if (tails.get(key) === tail) tails.delete(key);
+    });
+    return run;
+  };
+}
+
 export interface HostApiCallParams {
   invocationId: string;
   pluginId: string;
@@ -73,6 +96,7 @@ export interface HostApiDispatcherDeps {
 export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: unknown) => Promise<unknown> {
   const { store, log, secretsDir, certsDir, bundlesDir, rolesHolder, pluginInvoker } = deps;
   const pluginStatusValidators = compilePluginStatusValidators();
+  const withZoneLock = createKeyedMutex();
 
   function decodedGrants(pluginId: string): DecodedGrant[] {
     return store.listGrants(pluginId).map((g) => ({ cap: g.cap, scope: JSON.parse(g.scope_json) as Record<string, unknown> }));
@@ -100,7 +124,7 @@ export function buildHostApiDispatcher(deps: HostApiDispatcherDeps): (params: un
     if (!dnsProviderId) {
       throw new CapabilityError("no dnsProvider role is currently bound in the framework document");
     }
-    const result = await pluginInvoker(dnsProviderId, "dns.apply", { zone, action, record });
+    const result = await withZoneLock(zone.toLowerCase(), () => pluginInvoker(dnsProviderId, "dns.apply", { zone, action, record }));
     if (!result.ok) {
       throw new CapabilityError(`dns-provider '${dnsProviderId}' rejected the DNS change: ${result.error?.message ?? "unknown error"}`);
     }

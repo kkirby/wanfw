@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
-import { get as httpsGet } from "node:https";
+import { request as httpsRequest } from "node:https";
 import { applyDnsRecord, type DnsApplyInput } from "./apply.js";
-import { registrableZone, type FetchFn, type NamecheapConfig } from "./namecheap-client.js";
+import { registrableZone, type FetchFn, type FetchInit, type NamecheapConfig } from "./namecheap-client.js";
 
 /**
  * Hand-rolled NDJSON JSON-RPC loop -- same reasoning as every other v1
@@ -61,18 +61,30 @@ async function logStep(level: "info" | "warn" | "error", msg: string, fields?: R
  * outbound HTTP under this sandbox must do the same -- documented here as
  * the load-bearing reason, not just a style choice.
  */
-function httpGet(url: string): Promise<{ ok: boolean; status: number; text: () => Promise<string> }> {
+function httpRequest(url: string, init: FetchInit = {}): Promise<{ ok: boolean; status: number; text: () => Promise<string> }> {
   return new Promise((resolve, reject) => {
-    const req = httpsGet(url, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => {
-        const body = Buffer.concat(chunks).toString("utf8");
-        resolve({ ok: (res.statusCode ?? 0) < 400, status: res.statusCode ?? 0, text: async () => body });
-      });
-      res.on("error", reject);
-    });
+    const body = init.body === undefined ? undefined : Buffer.from(init.body, "utf8");
+    const req = httpsRequest(
+      url,
+      {
+        method: init.method ?? "GET",
+        headers: { ...(init.headers ?? {}), ...(body ? { "content-length": String(body.length) } : {}) },
+        timeout: 30_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({ ok: (res.statusCode ?? 0) < 400, status: res.statusCode ?? 0, text: async () => text });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error(`request to ${new URL(url).host} timed out after 30s`)));
     req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
   });
 }
 
@@ -80,12 +92,12 @@ async function loadConfig(): Promise<NamecheapConfig> {
   const apiUser = await getSecret("dns-namecheap/api-user");
   const username = await getSecret("dns-namecheap/username");
   const apiKey = await getSecret("dns-namecheap/api-key");
-  const ipRes = await httpGet("https://api.ipify.org?format=json");
+  const ipRes = await httpRequest("https://api.ipify.org?format=json");
   const { ip } = JSON.parse(await ipRes.text()) as { ip: string };
   return { apiUser, username, apiKey, clientIp: ip };
 }
 
-const realFetch: FetchFn = httpGet;
+const realFetch: FetchFn = httpRequest;
 
 const rl = createInterface({ input: process.stdin });
 

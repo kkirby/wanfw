@@ -1,4 +1,4 @@
-import { getHosts, setHosts, registrableZone, type DnsHost, type FetchFn, type NamecheapConfig } from "./namecheap-client.js";
+import { getZone, setHosts, registrableZone, NamecheapApiError, type DnsHost, type FetchFn, type NamecheapConfig } from "./namecheap-client.js";
 
 export interface DnsApplyInput {
   zone: string; // e.g. "example.tld" -- the caller's base domain; not necessarily the exact registered Namecheap domain, see registrableZone()
@@ -7,10 +7,6 @@ export interface DnsApplyInput {
 }
 
 export type DnsApplyOutput = Record<string, never>;
-
-function recordKey(h: Pick<DnsHost, "type" | "name">): string {
-  return `${h.type}:${h.name}`;
-}
 
 /**
  * Callers (cert-letsencrypt-dns01's `txtRecordNameFor`) hand us the
@@ -27,37 +23,82 @@ function recordKey(h: Pick<DnsHost, "type" | "name">): string {
  * label chain intact.
  */
 function relativeToZone(name: string, zone: string): string {
-  if (name === zone) return "@";
-  const suffix = `.${zone}`;
-  return name.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+  const lower = name.toLowerCase();
+  const zoneLower = zone.toLowerCase();
+  if (lower === zoneLower) return "@";
+  const suffix = `.${zoneLower}`;
+  return lower.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+}
+
+/** Full identity of a record, for the "nothing else changed" safety check. */
+function identity(h: DnsHost): string {
+  return JSON.stringify([h.type.toUpperCase(), h.name.toLowerCase(), h.address, h.ttl, h.mxPref ?? null]);
+}
+
+/**
+ * Which existing records the request targets. TXT records are matched on
+ * VALUE as well as name: several TXT values can legitimately coexist on one
+ * name (SPF next to a verification token; two in-flight ACME challenges on
+ * one `_acme-challenge` name), so a set must add alongside them and a
+ * delete must remove only the value it was asked to remove. Every other
+ * type keeps the original upsert-by-(type, name) semantics (one A/CNAME per
+ * name). A TXT delete with an empty value removes every TXT on that name.
+ */
+function targets(input: DnsApplyInput, relativeName: string): (h: DnsHost) => boolean {
+  const type = input.record.type.toUpperCase();
+  const name = relativeName.toLowerCase();
+  const sameName = (h: DnsHost) => h.type.toUpperCase() === type && h.name.toLowerCase() === name;
+  if (type === "TXT" && (input.action === "set" || input.record.value !== "")) {
+    return (h) => sameName(h) && h.address === input.record.value;
+  }
+  return sameName;
 }
 
 /**
  * dns.apply (§6.1, brokered by the orchestrator per T4.3 -- this plugin
  * never talks to another plugin directly, only to Namecheap's API). Since
- * `setHosts` replaces the whole record set, this always does a full
- * getHosts -> merge -> setHosts round trip rather than trying to find an
- * incremental API that doesn't exist. `action: "set"` upserts by
- * `(type, name)` key (a second TXT challenge on the same name replaces the
- * first, matching ACME's own re-issue behavior); `action: "delete"` removes
- * every record matching that key -- always attempted even on cleanup after
- * a failure elsewhere in the issue flow (T4.4's try/finally discipline
- * lives in the cert plugin, not here; this function is just idempotent
- * either way it's called).
+ * `setHosts` replaces the whole record set, this is a full getHosts ->
+ * merge -> setHosts round trip. A request that wouldn't change anything
+ * (setting an identical record, deleting one that isn't there) skips the
+ * write entirely, and before any write the merged set is checked to differ
+ * from what Namecheap returned ONLY in the targeted record -- so a future
+ * bug in the merge can fail a cert issuance but can never delete an
+ * operator's mail or redirect records.
  */
 export async function applyDnsRecord(fetchFn: FetchFn, config: NamecheapConfig, input: DnsApplyInput): Promise<DnsApplyOutput> {
   const zone = registrableZone(input.zone);
   const relativeName = relativeToZone(input.record.name, zone);
-  const existing = await getHosts(fetchFn, config, zone);
-  const key = recordKey({ type: input.record.type, name: relativeName });
+  const { hosts: existing, emailType } = await getZone(fetchFn, config, zone);
+  const isTarget = targets(input, relativeName);
 
-  const withoutMatching = existing.filter((h) => recordKey(h) !== key);
+  const kept = existing.filter((h) => !isTarget(h));
+  const desired: DnsHost = {
+    type: input.record.type,
+    name: relativeName,
+    address: input.record.value,
+    ttl: String(input.record.ttl ?? 300),
+  };
+  const next = input.action === "delete" ? kept : [...kept, desired];
 
-  const next =
+  const unchanged =
     input.action === "delete"
-      ? withoutMatching
-      : [...withoutMatching, { type: input.record.type, name: relativeName, address: input.record.value, ttl: String(input.record.ttl ?? 300) }];
+      ? kept.length === existing.length
+      : existing.filter(isTarget).length === 1 && identity({ ...existing.find(isTarget)!, mxPref: undefined }) === identity(desired);
+  if (unchanged) return {};
 
-  await setHosts(fetchFn, config, zone, next);
+  assertOnlyTargetChanged(existing, next, isTarget);
+  await setHosts(fetchFn, config, zone, next, { emailType });
   return {};
+}
+
+function assertOnlyTargetChanged(existing: DnsHost[], next: DnsHost[], isTarget: (h: DnsHost) => boolean): void {
+  const nextIds = new Set(next.map(identity));
+  const lost = existing.filter((h) => !isTarget(h) && !nextIds.has(identity(h)));
+  if (lost.length > 0) {
+    throw new NamecheapApiError(
+      `refusing to write the zone: the change would also remove ${lost.length} unrelated record(s) (${lost
+        .map((h) => `${h.type} ${h.name}`)
+        .join(", ")})`,
+    );
+  }
 }

@@ -13,11 +13,19 @@ import {
 
 const config: NamecheapConfig = { apiUser: "u", apiKey: "k", username: "u", clientIp: "1.2.3.4" };
 
-function xmlWithHosts(hosts: Array<{ type: string; name: string; address: string; ttl?: string }>): string {
+function xmlWithHosts(
+  hosts: Array<{ type: string; name: string; address: string; ttl?: string; mxPref?: string }>,
+  options: { emailType?: string } = {},
+): string {
+  // `address` is inserted verbatim, so a test can hand it pre-escaped XML (e.g. `&quot;`) exactly as Namecheap sends it.
   const hostTags = hosts
-    .map((h) => `<host Name="${h.name}" Type="${h.type}" Address="${h.address}" TTL="${h.ttl ?? "1800"}" />`)
+    .map(
+      (h, i) =>
+        `<host HostId="${i + 1}" Name="${h.name}" Type="${h.type}" Address="${h.address}"${h.mxPref ? ` MXPref="${h.mxPref}"` : ""} TTL="${h.ttl ?? "1800"}" AssociatedAppTitle="" FriendlyName="" IsActive="true" IsDDNSEnabled="false" />`,
+    )
     .join("");
-  return `<?xml version="1.0"?><ApiResponse Status="OK"><CommandResponse><DomainDNSGetHostsResult>${hostTags}</DomainDNSGetHostsResult></CommandResponse></ApiResponse>`;
+  const emailType = options.emailType ? ` EmailType="${options.emailType}"` : "";
+  return `<?xml version="1.0"?><ApiResponse Status="OK"><CommandResponse><DomainDNSGetHostsResult Domain="example.tld"${emailType} IsUsingOurDNS="true">${hostTags}</DomainDNSGetHostsResult></CommandResponse></ApiResponse>`;
 }
 
 function xmlOk(): string {
@@ -28,15 +36,27 @@ function xmlError(number: string, message: string): string {
   return `<?xml version="1.0"?><ApiResponse Status="ERROR"><Errors><Error Number="${number}">${message}</Error></Errors></ApiResponse>`;
 }
 
-function fakeFetch(responses: string[]): { fetchFn: FetchFn; calls: string[] } {
+/**
+ * `calls` holds each request as `url` (GET) or `url?body` (POST), so a
+ * test can assert on parameters regardless of which transport carried
+ * them; `methods` holds the HTTP method of each call.
+ */
+function fakeFetch(responses: string[]): { fetchFn: FetchFn; calls: string[]; methods: string[] } {
   const calls: string[] = [];
+  const methods: string[] = [];
   let i = 0;
-  const fetchFn: FetchFn = async (url) => {
-    calls.push(url);
+  const fetchFn: FetchFn = async (url, init) => {
+    calls.push(init?.body ? `${url}?${init.body}` : url);
+    methods.push(init?.method ?? "GET");
     const text = responses[i++] ?? responses[responses.length - 1]!;
     return { ok: true, status: 200, text: async () => text };
   };
-  return { fetchFn, calls };
+  return { fetchFn, calls, methods };
+}
+
+/** The setHosts request's parameters, decoded. */
+function setHostsParams(call: string): URLSearchParams {
+  return new URLSearchParams(call.slice(call.indexOf("?") + 1));
 }
 
 describe("dns-namecheap plugin (§6.1, §9)", () => {
@@ -75,9 +95,10 @@ describe("dns-namecheap plugin (§6.1, §9)", () => {
       expect(hosts).toEqual([{ type: "TXT", name: "_acme-challenge", address: "abc123", ttl: "1800" }]);
     });
 
-    it("setHosts sends every record as indexed HostName/RecordType/Address/TTL params", async () => {
-      const { fetchFn, calls } = fakeFetch([xmlOk()]);
+    it("setHosts sends every record as indexed HostName/RecordType/Address/TTL params, as a POST", async () => {
+      const { fetchFn, calls, methods } = fakeFetch([xmlOk()]);
       await setHosts(fetchFn, config, "example.tld", [{ type: "A", name: "@", address: "1.1.1.1", ttl: "300" }]);
+      expect(methods[0]).toBe("POST");
       expect(calls[0]).toContain("HostName1=%40");
       expect(calls[0]).toContain("RecordType1=A");
       expect(calls[0]).toContain("Address1=1.1.1.1");
@@ -113,9 +134,21 @@ describe("dns-namecheap plugin (§6.1, §9)", () => {
       expect(calls[1]).toContain("Address2=challenge-token");
     });
 
-    it("action 'set' on an existing (type, name) pair replaces it in place rather than duplicating (ACME re-issue re-uses the same TXT name)", async () => {
+    it("action 'set' on an existing non-TXT (type, name) pair replaces it in place rather than duplicating", async () => {
+      const { fetchFn, calls } = fakeFetch([xmlWithHosts([{ type: "A", name: "@", address: "1.1.1.1" }]), xmlOk()]);
+      await applyDnsRecord(fetchFn, config, {
+        zone: "example.tld",
+        action: "set",
+        record: { type: "A", name: "@", value: "2.2.2.2" },
+      });
+      const params = setHostsParams(calls[1]!);
+      expect(params.get("Address1")).toBe("2.2.2.2");
+      expect(params.has("Address2")).toBe(false);
+    });
+
+    it("action 'set' of a TXT value ADDS alongside other TXT values on the same name (SPF next to a verification token; two in-flight ACME challenges)", async () => {
       const { fetchFn, calls } = fakeFetch([
-        xmlWithHosts([{ type: "TXT", name: "_acme-challenge", address: "old-token" }]),
+        xmlWithHosts([{ type: "TXT", name: "_acme-challenge", address: "other-token" }]),
         xmlOk(),
       ]);
       await applyDnsRecord(fetchFn, config, {
@@ -123,9 +156,39 @@ describe("dns-namecheap plugin (§6.1, §9)", () => {
         action: "set",
         record: { type: "TXT", name: "_acme-challenge", value: "new-token" },
       });
-      const setHostsCall = calls[1]!;
-      expect(setHostsCall).toContain("Address1=new-token");
-      expect(setHostsCall).not.toContain("old-token");
+      const params = setHostsParams(calls[1]!);
+      expect([params.get("Address1"), params.get("Address2")].sort()).toEqual(["new-token", "other-token"]);
+    });
+
+    it("action 'delete' of a TXT value removes only that value, never a sibling TXT on the same name", async () => {
+      const { fetchFn, calls } = fakeFetch([
+        xmlWithHosts([
+          { type: "TXT", name: "_acme-challenge", address: "keep-me" },
+          { type: "TXT", name: "_acme-challenge", address: "delete-me" },
+        ]),
+        xmlOk(),
+      ]);
+      await applyDnsRecord(fetchFn, config, {
+        zone: "example.tld",
+        action: "delete",
+        record: { type: "TXT", name: "_acme-challenge", value: "delete-me" },
+      });
+      const params = setHostsParams(calls[1]!);
+      expect(params.get("Address1")).toBe("keep-me");
+      expect(params.has("Address2")).toBe(false);
+    });
+
+    it("setting a record that already exists identically does not write the zone at all", async () => {
+      const { fetchFn, calls } = fakeFetch([
+        xmlWithHosts([{ type: "TXT", name: "_acme-challenge", address: "token", ttl: "60", mxPref: "10" }]),
+        xmlOk(),
+      ]);
+      await applyDnsRecord(fetchFn, config, {
+        zone: "example.tld",
+        action: "set",
+        record: { type: "TXT", name: "_acme-challenge", value: "token", ttl: 60 },
+      });
+      expect(calls).toHaveLength(1);
     });
 
     it("action 'delete' removes the matching record and leaves everything else untouched", async () => {
@@ -155,7 +218,8 @@ describe("dns-namecheap plugin (§6.1, §9)", () => {
           record: { type: "TXT", name: "_acme-challenge", value: "never-existed" },
         }),
       ).resolves.toEqual({});
-      expect(calls[1]).toContain("RecordType1=A");
+      // nothing to remove -> no setHosts round trip at all (fewer writes to a whole-zone-replace API is strictly safer)
+      expect(calls).toHaveLength(1);
     });
 
     it("propagates the 403/allowlist error message up through applyDnsRecord unchanged", async () => {
@@ -200,6 +264,118 @@ describe("dns-namecheap plugin (§6.1, §9)", () => {
         record: { type: "A", name: "example.tld", value: "1.2.3.4" },
       });
       expect(calls[1]).toContain("HostName1=%40");
+    });
+  });
+
+  describe("record safety -- getHosts -> setHosts must never lose or alter an unrelated record", () => {
+    const dkim =
+      "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu5/abc+def/ghi==";
+
+    it("regression: records whose values contain '/' (DKIM keys, URL redirects) survive a challenge write -- the old tag regex silently skipped them, so setHosts deleted them", async () => {
+      const { fetchFn, calls } = fakeFetch([
+        xmlWithHosts([
+          { type: "TXT", name: "google._domainkey", address: dkim },
+          { type: "URL", name: "www", address: "http://example.tld/landing/" },
+          { type: "A", name: "@", address: "1.1.1.1" },
+        ]),
+        xmlOk(),
+      ]);
+      await applyDnsRecord(fetchFn, config, {
+        zone: "example.tld",
+        action: "set",
+        record: { type: "TXT", name: "_acme-challenge", value: "token" },
+      });
+      const params = setHostsParams(calls[1]!);
+      const sent = [1, 2, 3, 4].map((n) => `${params.get(`RecordType${n}`)} ${params.get(`HostName${n}`)} ${params.get(`Address${n}`)}`);
+      expect(sent).toContain(`TXT google._domainkey ${dkim}`);
+      expect(sent).toContain("URL www http://example.tld/landing/");
+      expect(sent).toContain("A @ 1.1.1.1");
+      expect(sent).toContain("TXT _acme-challenge token");
+    });
+
+    it("decodes XML entities on read, so values go back to Namecheap exactly as they were (not double-encoded)", async () => {
+      const { fetchFn, calls } = fakeFetch([
+        xmlWithHosts([{ type: "TXT", name: "@", address: "&quot;v=spf1 include:_spf.example.tld ~all&quot; &amp; more" }]),
+        xmlOk(),
+      ]);
+      const hosts = await getHosts(fetchFn, config, "example.tld");
+      expect(hosts[0]!.address).toBe('"v=spf1 include:_spf.example.tld ~all" & more');
+
+      const second = fakeFetch([
+        xmlWithHosts([{ type: "TXT", name: "@", address: "&quot;v=spf1 ~all&quot;" }]),
+        xmlOk(),
+      ]);
+      await applyDnsRecord(second.fetchFn, config, {
+        zone: "example.tld",
+        action: "set",
+        record: { type: "TXT", name: "_acme-challenge", value: "token" },
+      });
+      expect(setHostsParams(second.calls[1]!).get("Address1")).toBe('"v=spf1 ~all"');
+      expect(calls).toHaveLength(1);
+    });
+
+    it("round-trips each record's MXPref, so MX priorities aren't reset to Namecheap's default of 10", async () => {
+      const { fetchFn, calls } = fakeFetch([
+        xmlWithHosts([
+          { type: "MX", name: "@", address: "mx1.mail.example.net.", mxPref: "5" },
+          { type: "MX", name: "@", address: "mx2.mail.example.net.", mxPref: "20" },
+        ]),
+        xmlOk(),
+      ]);
+      await applyDnsRecord(fetchFn, config, {
+        zone: "example.tld",
+        action: "set",
+        record: { type: "TXT", name: "_acme-challenge", value: "token" },
+      });
+      const params = setHostsParams(calls[1]!);
+      expect(params.get("MXPref1")).toBe("5");
+      expect(params.get("MXPref2")).toBe("20");
+    });
+
+    it("round-trips the domain's EmailType, so the domain's mail setting isn't reset by a challenge write", async () => {
+      const { fetchFn, calls } = fakeFetch([
+        xmlWithHosts([{ type: "MX", name: "@", address: "mx.example.net.", mxPref: "10" }], { emailType: "MX" }),
+        xmlOk(),
+      ]);
+      await applyDnsRecord(fetchFn, config, {
+        zone: "example.tld",
+        action: "set",
+        record: { type: "TXT", name: "_acme-challenge", value: "token" },
+      });
+      expect(setHostsParams(calls[1]!).get("EmailType")).toBe("MX");
+    });
+
+    it("refuses to write anything if any <host> tag in the response couldn't be parsed (writing back a partial list would delete the rest)", async () => {
+      const malformed = xmlWithHosts([{ type: "A", name: "@", address: "1.1.1.1" }]).replace(
+        "</DomainDNSGetHostsResult>",
+        `<host HostId="9" Address="something-without-a-type-or-name" /></DomainDNSGetHostsResult>`,
+      );
+      const { fetchFn, calls } = fakeFetch([malformed, xmlOk()]);
+      await expect(
+        applyDnsRecord(fetchFn, config, {
+          zone: "example.tld",
+          action: "set",
+          record: { type: "TXT", name: "_acme-challenge", value: "token" },
+        }),
+      ).rejects.toThrow(/refusing to modify the zone: parsed 1 of 2/);
+      expect(calls).toHaveLength(1); // getHosts only -- setHosts never attempted
+    });
+
+    it("parses attribute values containing '>' and single-quoted attributes", async () => {
+      const xml = `<?xml version="1.0"?><ApiResponse Status="OK"><CommandResponse><DomainDNSGetHostsResult Domain="example.tld"><host Name='@' Type="TXT" Address="a>b/c" TTL="60" /></DomainDNSGetHostsResult></CommandResponse></ApiResponse>`;
+      const { fetchFn } = fakeFetch([xml]);
+      expect(await getHosts(fetchFn, config, "example.tld")).toEqual([{ type: "TXT", name: "@", address: "a>b/c", ttl: "60" }]);
+    });
+
+    it("throws if setHosts doesn't report IsSuccess=\"true\"", async () => {
+      const notSuccessful = `<?xml version="1.0"?><ApiResponse Status="OK"><CommandResponse><DomainDNSSetHostsResult Domain="example.tld" IsSuccess="false" /></CommandResponse></ApiResponse>`;
+      const { fetchFn } = fakeFetch([notSuccessful]);
+      await expect(setHosts(fetchFn, config, "example.tld", [])).rejects.toThrow(/IsSuccess/);
+    });
+
+    it("throws on Status=\"ERROR\" even when no <Errors> block explains why", async () => {
+      const { fetchFn } = fakeFetch([`<?xml version="1.0"?><ApiResponse Status="ERROR"></ApiResponse>`]);
+      await expect(getHosts(fetchFn, config, "example.tld")).rejects.toThrow(NamecheapApiError);
     });
   });
 });

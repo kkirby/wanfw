@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "../state-store/store.js";
 import { createLogger } from "../logger.js";
-import { buildHostApiDispatcher, CapabilityError } from "./dispatcher.js";
+import { buildHostApiDispatcher, CapabilityError, createKeyedMutex } from "./dispatcher.js";
 import type { FrameworkRolesHolder } from "../reconciler/core-stages.js";
 import type { PluginInvoker, PluginInvokeResult } from "../reconciler/plan-stage.js";
 import { currentCertPaths } from "../certs/store.js";
@@ -233,6 +233,44 @@ describe("buildHostApiDispatcher", () => {
           input: { zone: "example.tld", action: "set", record: { type: "TXT", name: "_acme-challenge", value: "token" } },
         },
       ]);
+    });
+
+    it("serializes overlapping dns.apply calls on the same zone (whole-zone-replace providers would otherwise lose one write), but not across different zones", async () => {
+      const events: string[] = [];
+      const releases = new Map<string, () => void>();
+      const { dispatch, store } = freshDispatcher({
+        roles: { dnsProvider: "dns-namecheap" },
+        pluginInvoker: async (_pluginId, _task, input) => {
+          const { zone, record } = input as { zone: string; record: { value: string } };
+          const label = `${zone}:${record.value}`;
+          events.push(`start ${label}`);
+          await new Promise<void>((resolve) => releases.set(label, resolve));
+          events.push(`end ${label}`);
+          return { ok: true, result: {} };
+        },
+      });
+      grant(store, "cert-letsencrypt-dns01", "dns.record.write", { zones: ["example.tld", "other.tld"] });
+      const set = (zone: string, value: string) =>
+        dispatch({
+          invocationId: value,
+          pluginId: "cert-letsencrypt-dns01",
+          method: "dns.setRecord",
+          args: { zone, record: { type: "TXT", name: "_acme-challenge", value } },
+        });
+
+      const first = set("example.tld", "a");
+      const second = set("example.tld", "b"); // same zone
+      const other = set("other.tld", "c");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(events).toEqual(["start example.tld:a", "start other.tld:c"]); // b waits for a; c doesn't wait for anything
+
+      releases.get("example.tld:a")!();
+      await first;
+      await new Promise((r) => setTimeout(r, 10));
+      expect(events).toContain("start example.tld:b");
+      releases.get("example.tld:b")!();
+      releases.get("other.tld:c")!();
+      await Promise.all([second, other]);
     });
 
     it("dns.deleteRecord brokers with action: 'delete'", async () => {
@@ -576,6 +614,14 @@ describe("buildHostApiDispatcher", () => {
       await expect(
         dispatch({ invocationId: "i1", pluginId: "deploy-docker", method: "status.report", args: { status: { type: "deploy", phase: "ok" } } }),
       ).resolves.toEqual({});
+    });
+  });
+
+  describe("createKeyedMutex", () => {
+    it("runs the next call for a key even after the previous one rejected (a failed DNS write must not wedge the zone forever)", async () => {
+      const lock = createKeyedMutex();
+      await expect(lock("z", async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+      await expect(lock("z", async () => "ok")).resolves.toBe("ok");
     });
   });
 });
