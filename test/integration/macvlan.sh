@@ -182,8 +182,11 @@ if [ "$BROKEN_PHASE" = "error" ]; then
 else
   fail "the broken service's phase is '$BROKEN_PHASE', not error"
 fi
-if [ "$ECHO_PHASE" = "live" ] && docker inspect -f '{{.State.Running}}' wanfw_echo 2>/dev/null | grep -q true; then
-  pass "the healthy service is still live"
+# This test binds no cert issuer, so the healthy service is `degraded` (no
+# trusted cert for its hostname) rather than `live` -- what matters is that
+# the broken service didn't make it `error` or stop it.
+if [ "$ECHO_PHASE" != "error" ] && [ -n "$ECHO_PHASE" ] && docker inspect -f '{{.State.Running}}' wanfw_echo 2>/dev/null | grep -q true; then
+  pass "the healthy service is unaffected (phase '$ECHO_PHASE', container running)"
 else
   fail "the healthy service was affected (phase '$ECHO_PHASE')"
 fi
