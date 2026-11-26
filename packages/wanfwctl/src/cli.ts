@@ -212,16 +212,18 @@ export function buildProgram(deps: CliDeps): Command {
   plugin
     .command("trust [idAtHash]")
     .description("Trust a staged bundle (id@sha256), or all built-ins with --builtin-all")
-    .option("--builtin-all", "batch-trust every built-in the pluginhost ships")
+    .option("--builtin-all", "batch-trust every production built-in this image ships")
+    .option("--include-test-only", "with --builtin-all, also trust test-only built-ins (dns-mock) -- test harnesses only, never a real deployment")
     .option("--yes", "skip the confirmation prompt (required for non-interactive use)")
-    .action(async (idAtHash: string | undefined, opts: { builtinAll?: boolean; yes?: boolean }) => {
+    .action(async (idAtHash: string | undefined, opts: { builtinAll?: boolean; includeTestOnly?: boolean; yes?: boolean }) => {
       if (opts.builtinAll) {
         if (!opts.yes) {
           deps.stdout("Re-run with --yes to confirm batch-trusting every built-in plugin.");
           process.exitCode = EXIT_CODES.ok;
           return;
         }
-        await withAdminRequest(deps, "POST", "/plugins/trust-builtins", undefined, (body) => {
+        const body = opts.includeTestOnly ? { includeTestOnly: true } : undefined;
+        await withAdminRequest(deps, "POST", "/plugins/trust-builtins", body, (body) => {
           deps.stdout(JSON.stringify(body, null, 2));
         });
         return;
@@ -239,10 +241,17 @@ export function buildProgram(deps: CliDeps): Command {
         return;
       }
       await withAdminRequest(deps, "POST", "/plugins/trust", { id, sha256 }, (body) => {
-        const result = body as { grantedCaps: string[]; upgradeDiff?: { added: unknown[]; removed: unknown[] } };
+        const result = body as {
+          grantedCaps: string[];
+          upgradeDiff?: { added: Array<{ cap: string }>; removed: Array<{ cap: string }>; scopeChanged?: Array<{ cap: string }> };
+        };
         deps.stdout(`trusted ${id}@${sha256}. capabilities: ${result.grantedCaps.join(", ")}`);
-        if (result.upgradeDiff && (result.upgradeDiff.added.length || result.upgradeDiff.removed.length)) {
-          deps.stdout(`upgrade diff: +${result.upgradeDiff.added.length} -${result.upgradeDiff.removed.length} capabilities`);
+        const diff = result.upgradeDiff;
+        if (diff && (diff.added.length || diff.removed.length || diff.scopeChanged?.length)) {
+          deps.stdout(`upgrade diff: +${diff.added.length} -${diff.removed.length} capabilities, ${diff.scopeChanged?.length ?? 0} scope change(s)`);
+          for (const c of diff.added) deps.stdout(`  + ${c.cap}`);
+          for (const c of diff.removed) deps.stdout(`  - ${c.cap} (grant revoked)`);
+          for (const c of diff.scopeChanged ?? []) deps.stdout(`  ~ ${c.cap} (scope changed)`);
         }
       });
     });

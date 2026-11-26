@@ -163,7 +163,10 @@ describe("wanfwctl-inner CLI", () => {
     expect(out.errLines.join("")).toMatch(/TAMPER DETECTED at seq 3/);
   });
 
+  let lastTrustBuiltinsBody: unknown;
+
   async function bootPluginRouter() {
+    lastTrustBuiltinsBody = undefined;
     const router = new JsonUdsRouter();
     let trustCalls = 0;
     router.register("GET", "/plugins", async () => ({ status: 200, body: { trusted: [] } }));
@@ -177,10 +180,10 @@ describe("wanfwctl-inner CLI", () => {
       const { id, sha256 } = body as { id: string; sha256: string };
       return { status: 200, body: { pluginId: id, version: "0.1.0", sha256, grantedCaps: ["docker.image.pull"] } };
     });
-    router.register("POST", "/plugins/trust-builtins", async () => ({
-      status: 200,
-      body: { trusted: [{ pluginId: "deploy-docker" }] },
-    }));
+    router.register("POST", "/plugins/trust-builtins", async ({ body }) => {
+      lastTrustBuiltinsBody = body;
+      return { status: 200, body: { trusted: [{ pluginId: "deploy-docker" }] } };
+    });
     router.register("POST", "/plugins/untrust", async ({ body }) => ({
       status: 200,
       body: { pluginId: (body as { id: string }).id, untrusted: true },
@@ -244,12 +247,21 @@ describe("wanfwctl-inner CLI", () => {
     expect(out.lines.join("")).toMatch(/Re-run with --yes/);
   });
 
-  it("plugin trust --builtin-all --yes trusts every built-in", async () => {
+  it("plugin trust --builtin-all --yes trusts every production built-in (no includeTestOnly sent)", async () => {
     const { socketPath } = await bootPluginRouter();
     const out = captureOutput();
     const code = await runCli(["plugin", "trust", "--builtin-all", "--yes"], { adminSocketPath: socketPath, ...out });
     expect(code).toBe(EXIT_CODES.ok);
     expect(JSON.parse(out.lines.join(""))).toEqual({ trusted: [{ pluginId: "deploy-docker" }] });
+    expect(lastTrustBuiltinsBody).toBeUndefined();
+  });
+
+  it("plugin trust --builtin-all --include-test-only --yes asks for test-only built-ins too", async () => {
+    const { socketPath } = await bootPluginRouter();
+    const out = captureOutput();
+    const code = await runCli(["plugin", "trust", "--builtin-all", "--include-test-only", "--yes"], { adminSocketPath: socketPath, ...out });
+    expect(code).toBe(EXIT_CODES.ok);
+    expect(lastTrustBuiltinsBody).toEqual({ includeTestOnly: true });
   });
 
   it("plugin untrust --yes calls the admin socket", async () => {

@@ -159,6 +159,36 @@ export class StateStore {
     );
   }
 
+  /**
+   * Makes `record` the plugin's ONLY live trust record and `grants` its
+   * ONLY live grants, in one transaction: every other live record (any
+   * version) and every live grant for that plugin is soft-revoked first.
+   * Re-trusting used to append, so live grants became the union of every
+   * version ever trusted -- a capability a newer manifest dropped or
+   * narrowed stayed granted.
+   */
+  replaceTrust(record: Omit<TrustRecordRow, "revoked_at">, grants: Array<Omit<GrantRow, "id" | "revoked_at">>): void {
+    this.db.transaction(() => {
+      const now = new Date().toISOString();
+      this.db.prepare("UPDATE trust_records SET revoked_at = ? WHERE plugin_id = ? AND revoked_at IS NULL").run(now, record.plugin_id);
+      this.revokeAllGrants(record.plugin_id, now);
+      this.insertTrustRecord(record);
+      for (const grant of grants) this.insertGrant(grant);
+    })();
+  }
+
+  /** Replaces a plugin's live grants (leaving its trust record alone), in one transaction. */
+  replaceGrants(pluginId: string, grants: Array<Omit<GrantRow, "id" | "revoked_at">>): void {
+    this.db.transaction(() => {
+      this.revokeAllGrants(pluginId, new Date().toISOString());
+      for (const grant of grants) this.insertGrant(grant);
+    })();
+  }
+
+  private revokeAllGrants(pluginId: string, at: string): void {
+    this.db.prepare("UPDATE grants SET revoked_at = ? WHERE plugin_id = ? AND revoked_at IS NULL").run(at, pluginId);
+  }
+
   // -- approvals -------------------------------------------------------------
   insertApproval(row: Omit<ApprovalRow, "revoked_at">): void {
     this.db

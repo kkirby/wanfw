@@ -1,6 +1,6 @@
 import { describe, expect, it, afterEach } from "vitest";
 import { request } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server } from "node:http";
@@ -280,7 +280,7 @@ describe("admin socket: /plugins/trust-builtins ids filter (T5.3)", () => {
     await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }).catch(() => {})));
   });
 
-  async function bootWithBuiltins(builtinIds: string[]) {
+  async function bootWithBuiltins(builtinIds: string[], options: { builtinsDir?: string } = {}) {
     const heartbeat: HeartbeatState = { current: { phase: "pending-init", ts: "x", version: "0.1.0" } };
     const dbDir = await mkdtemp(join(tmpdir(), "wanfw-admin-state-"));
     dirs.push(dbDir);
@@ -308,7 +308,12 @@ describe("admin socket: /plugins/trust-builtins ids filter (T5.3)", () => {
     const connection = {
       call: async (method: string, params?: unknown) => {
         if (method === "builtins.list") {
-          return builtinIds.map((id) => ({ id, version: "0.1.0", manifest: { id, version: "0.1.0", types: [], capabilities: [] }, sha256: `${id}-sha` }));
+          return builtinIds.map((id) => ({
+            id,
+            version: "0.1.0",
+            manifest: { id, version: "0.1.0", types: [], capabilities: [], ...(id === "dns-mock" ? { testOnly: true } : {}) },
+            sha256: `${id}-sha`,
+          }));
         }
         if (method === "builtins.read") {
           return { files: [{ relPath: "manifest.json", contentBase64: Buffer.from(JSON.stringify({ id: (params as { id: string }).id, version: "0.1.0", manifestVersion: 1, frameworkApi: "^1.0.0", types: [], entrypoint: "main.js", runtime: "node22", capabilities: [] })).toString("base64") }] };
@@ -332,19 +337,46 @@ describe("admin socket: /plugins/trust-builtins ids filter (T5.3)", () => {
       secretsDir,
       certsDir,
       gateSnapshotHolder: { services: new Map() },
+      builtinsDir: options.builtinsDir,
     });
     const socketPath = join(socketDir, "admin.sock");
     const server = listenOnUnixSocket(router, socketPath, 0o600);
     servers.push(server);
     await new Promise((r) => setTimeout(r, 50));
-    return { socketPath, store };
+    return { socketPath, store, bundlesDir };
   }
 
-  it("with no ids filter, trusts every builtin the image ships (pre-T5.3 behavior, still used by --builtin-all)", async () => {
+  it("with no ids filter (--builtin-all), trusts every PRODUCTION builtin -- a testOnly one (dns-mock) is skipped", async () => {
     const { socketPath, store } = await bootWithBuiltins(["deploy-docker", "dns-mock"]);
     const res = await requestOverSocket(socketPath, "POST", "/plugins/trust-builtins");
     expect(res.status).toBe(200);
+    expect(store.listTrustRecords().map((r) => r.plugin_id).sort()).toEqual(["deploy-docker"]);
+  });
+
+  it("includeTestOnly (--builtin-all --include-test-only, the Pebble harness) trusts test-only builtins too", async () => {
+    const { socketPath, store } = await bootWithBuiltins(["deploy-docker", "dns-mock"]);
+    const res = await requestOverSocket(socketPath, "POST", "/plugins/trust-builtins", { includeTestOnly: true });
+    expect(res.status).toBe(200);
     expect(store.listTrustRecords().map((r) => r.plugin_id).sort()).toEqual(["deploy-docker", "dns-mock"]);
+  });
+
+  it("trusts the orchestrator image's own built-in bytes when it has them (never the pluginhost's copy)", async () => {
+    const builtinsDir = await mkdtemp(join(tmpdir(), "wanfw-admin-builtins-"));
+    dirs.push(builtinsDir);
+    const manifest = { manifestVersion: 1, id: "network-bridge", version: "0.1.0", frameworkApi: "^1.0.0", types: ["network-provider"], entrypoint: "main.js", runtime: "node22", capabilities: [] };
+    await mkdir(join(builtinsDir, "network-bridge", "dist"), { recursive: true });
+    await writeFile(join(builtinsDir, "network-bridge", "manifest.json"), JSON.stringify(manifest));
+    await writeFile(join(builtinsDir, "network-bridge", "dist", "main.js"), "// local\n");
+    const { hashBundleDir } = await import("@wanfw/core-schemas");
+    const localSha = await hashBundleDir(join(builtinsDir, "network-bridge"));
+
+    // The pluginhost advertises a different built-in entirely; it must not be consulted.
+    const { socketPath, store, bundlesDir } = await bootWithBuiltins(["deploy-docker"], { builtinsDir });
+    const res = await requestOverSocket(socketPath, "POST", "/plugins/trust-builtins");
+    expect(res.status).toBe(200);
+    expect((res.body as { source: string }).source).toBe("orchestrator-image");
+    expect(store.listTrustRecords().map((r) => [r.plugin_id, r.sha256])).toEqual([["network-bridge", localSha]]);
+    expect(await hashBundleDir(join(bundlesDir, localSha))).toBe(localSha);
   });
 
   it("with an ids filter, trusts only the named builtins -- dns-mock is never trusted when omitted from the list", async () => {

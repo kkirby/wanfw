@@ -20,6 +20,56 @@ export interface DoctorDeps {
   /** pluginhost's `helper.wanIp`/`helper.resolveA` RPCs, injected so doctor is testable without a live pluginhost connection. */
   detectWanIp?: () => Promise<string | undefined>;
   resolveA?: (hostname: string) => Promise<string[]>;
+  /** Built-in bundle hashes (id -> sha256, test-only built-ins excluded) in the orchestrator's own image and in the pluginhost's, for the built-in consistency check. */
+  orchestratorBuiltinShas?: () => Promise<Record<string, string>>;
+  pluginhostBuiltinShas?: () => Promise<Record<string, string>>;
+}
+
+/**
+ * Built-ins: the orchestrator trusts (and auto-upgrades to) its own image's
+ * copy of each built-in, while the pluginhost image carries another copy
+ * built from the same source. They should be byte-identical; when they
+ * aren't (one image rebuilt without the other), say so plainly. Also flags
+ * a trusted built-in whose bytes differ from this image's -- normally
+ * repaired automatically at boot, so seeing it means the boot-time
+ * upgrade was skipped (e.g. an operator's own build of that plugin is
+ * trusted instead).
+ */
+export async function builtinConsistencyCheck(deps: DoctorDeps): Promise<DoctorCheck> {
+  if (!deps.orchestratorBuiltinShas) {
+    return { name: "builtins", status: "skip", message: "this orchestrator image ships no built-in bundles of its own" };
+  }
+  const local = await deps.orchestratorBuiltinShas();
+  const problems: string[] = [];
+
+  if (deps.pluginhostBuiltinShas) {
+    try {
+      const remote = await deps.pluginhostBuiltinShas();
+      const drifted = Object.keys(local).filter((id) => remote[id] !== undefined && remote[id] !== local[id]);
+      if (drifted.length > 0) {
+        problems.push(
+          `the pluginhost image's built-ins differ from the orchestrator image's (${drifted.join(", ")}) -- rebuild both together: docker compose -f deploy/docker-compose.yml up -d --build`,
+        );
+      }
+    } catch (err) {
+      problems.push(`could not list the pluginhost's built-ins: ${(err as Error).message}`);
+    }
+  }
+
+  const live = deps.store.listTrustRecords();
+  const stale = Object.entries(local)
+    .map(([id, sha]) => ({ id, sha, trusted: live.filter((r) => r.plugin_id === id).at(-1) }))
+    .filter((b) => b.trusted && b.trusted.sha256 !== b.sha)
+    .map((b) => b.id);
+  if (stale.length > 0) {
+    problems.push(
+      `trusted bytes for ${stale.join(", ")} differ from this image's built-in -- expected only if you trusted your own build of it; otherwise restart the orchestrator so its boot-time upgrade runs`,
+    );
+  }
+
+  return problems.length > 0
+    ? { name: "builtins", status: "warn", message: problems.join("; ") }
+    : { name: "builtins", status: "pass", message: `${Object.keys(local).length} built-in plugin(s) consistent across images and trust` };
 }
 
 /**
@@ -45,6 +95,9 @@ export async function runDoctorChecks(deps: DoctorDeps): Promise<DoctorCheck[]> 
   } else {
     checks.push({ name: "docker-socket", status: "fail", message: `Docker socket not found at ${deps.dockerSocketPath}` });
   }
+
+  // 1b. Built-in bundle consistency (independent of init state).
+  checks.push(await builtinConsistencyCheck(deps));
 
   // 2. Framework document exists.
   const frameworkRaw = deps.store.getFrameworkDoc();

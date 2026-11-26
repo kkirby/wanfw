@@ -171,20 +171,16 @@ wanfwctl audit tail --verify                    # recompute the hash chain and c
 
 ## 13. Update story
 
-```sh
-docker compose -f deploy/docker-compose.yml pull
-docker compose -f deploy/docker-compose.yml up -d
-```
-
-A straightforward `pull` + `up -d`, per spec §16. Base images are pinned by digest in the published compose file and Dockerfiles (T6.3); bumping wanfw itself means pulling new framework images, not chasing floating tags.
-
-**If the update changed any built-in plugin's code**, also re-trust the built-ins afterward:
+wanfw's images are built locally from this repository (there is no registry to `pull` from), so updating is a pull of the source plus a rebuild:
 
 ```sh
-wanfwctl plugin trust --builtin-all --yes
+git pull
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-This matters because trust pins the *exact bytes* a plugin was trusted with, in a persistent volume (`wanfw_bundles`) -- completely separate from whatever code is currently sitting in the freshly-pulled image. Every invocation runs whatever's currently trusted, not whatever the container happens to ship. Skipping this step means the new image is running, but every plugin invocation (including the reconciler's own automatic cert renewal, DNS updates, etc.) silently keeps executing the *old* code -- often producing the exact same failure as before the update, with no indication anything is stale.
+Base images are pinned by digest in the Dockerfiles (T6.3), so a rebuild only changes what this repository changed.
+
+**Built-in plugins upgrade themselves.** Trust pins the exact bytes a plugin was trusted with (a copy in the `wanfw_bundles` volume), so new plugin code in a rebuilt image would otherwise never run. On every start, the orchestrator compares each built-in bundle in its own image with the one currently trusted, and re-trusts any that changed: old grants revoked, new ones from the new manifest, logged and audited (`plugin.trust` with `auto: true` and the capability diff). There's no manual re-trust step. It never touches a plugin you never trusted or explicitly untrusted, a plugin you trusted from your own upload, or test-only plugins like `dns-mock`. `wanfwctl doctor` warns if the orchestrator and pluginhost images disagree about a built-in (one rebuilt without the other).
 
 ## 14. Uninstalling wanfw
 

@@ -9,10 +9,13 @@ import {
   trustStagedBundle,
   trustBuiltin,
   untrustPlugin,
+  readLocalBuiltins,
   TrustFlowError,
   type TrustFlowDeps,
+  type BundleFile,
   invokeTrustedPlugin,
 } from "./trust/index.js";
+import type { Manifest } from "@wanfw/core-schemas";
 import { publishComposedSchema } from "./composed-schema/index.js";
 import { canonicalApprovalPayload } from "./signing-key.js";
 import type { GateSnapshotHolder } from "./reconciler/index.js";
@@ -53,6 +56,8 @@ export interface AdminSocketDeps {
   docker?: DockerClient;
   dockerSocketPath?: string;
   probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
+  /** The orchestrator image's own built-in bundles. When present (every real deployment), `trust-builtins` trusts these bytes rather than the pluginhost's copy -- the same source boot-time built-in upgrades use. */
+  builtinsDir?: string;
 }
 
 /**
@@ -146,39 +151,52 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
   });
 
   router.register("POST", "/plugins/trust-builtins", async ({ body }) => {
-    const connection = deps.pluginConnectionHolder.connection;
-    if (!connection) {
-      return { status: 502, body: { error: "pluginhost_unreachable", message: "no active pluginhost connection" } };
+    // `ids` (T5.3): trust exactly these built-ins (what `wanfwctl init`
+    // sends). Without it (`--builtin-all`), every PRODUCTION built-in is
+    // trusted -- test-only ones (manifest `testOnly`, e.g. dns-mock for
+    // the Pebble harness) only with an explicit `includeTestOnly`, so the
+    // documented "re-trust everything" command can never put a mock DNS
+    // provider on a real deployment.
+    const { ids, includeTestOnly } = (body ?? {}) as { ids?: string[]; includeTestOnly?: boolean };
+
+    let builtins: Array<{ id: string; version: string; manifest: Manifest; sha256: string; files?: BundleFile[] }> = deps.builtinsDir
+      ? await readLocalBuiltins(deps.builtinsDir)
+      : [];
+    const fromPluginhost = builtins.length === 0;
+    if (fromPluginhost) {
+      // Fallback for an orchestrator image that predates shipping its own
+      // built-ins: ask the pluginhost, as before.
+      const connection = deps.pluginConnectionHolder.connection;
+      if (!connection) {
+        return { status: 502, body: { error: "pluginhost_unreachable", message: "no active pluginhost connection" } };
+      }
+      builtins = (await connection.call("builtins.list")) as typeof builtins;
     }
-    // Optional `ids` filter (T5.3): the pluginhost image ships test-only
-    // builtins alongside production ones (e.g. dns-mock, T4.7's Pebble
-    // harness) -- `wanfwctl init` must never trust those on a real
-    // deployment. Omitted (the pre-T5.3 behavior, still used by
-    // `--builtin-all` for dev/test) trusts every builtin the image ships.
-    const { ids } = (body ?? {}) as { ids?: string[] };
-    const builtins = (await connection.call("builtins.list")) as Array<{
-      id: string;
-      version: string;
-      manifest: unknown;
-      sha256: string;
-    }>;
-    const filtered = ids ? builtins.filter((b) => ids.includes(b.id)) : builtins;
+
+    const filtered = ids
+      ? builtins.filter((b) => ids.includes(b.id))
+      : builtins.filter((b) => includeTestOnly || !b.manifest.testOnly);
     const results = [];
     for (const builtin of filtered) {
-      const read = (await connection.call("builtins.read", { id: builtin.id })) as {
-        files: Array<{ relPath: string; contentBase64: string }>;
-      };
+      let files = builtin.files;
+      if (!files) {
+        const connection = deps.pluginConnectionHolder.connection;
+        if (!connection) {
+          return { status: 502, body: { error: "pluginhost_unreachable", message: "no active pluginhost connection" } };
+        }
+        files = ((await connection.call("builtins.read", { id: builtin.id })) as { files: BundleFile[] }).files;
+      }
       const result = await trustBuiltin(trustDeps(), {
         id: builtin.id,
         version: builtin.version,
-        manifest: builtin.manifest as never,
+        manifest: builtin.manifest,
         sha256: builtin.sha256,
-        files: read.files,
+        files,
       });
       results.push(result);
     }
     await publishComposedSchema(store, deps.bundlesDir, deps.statusDir);
-    return { status: 200, body: { trusted: results } };
+    return { status: 200, body: { trusted: results, source: fromPluginhost ? "pluginhost" : "orchestrator-image" } };
   });
 
   // WAN IP detection (T5.3, §11 init): the pluginhost's `helper.wanIp` RPC
@@ -207,11 +225,19 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
   // failing the whole report.
   router.register("GET", "/doctor", async () => {
     const connection = deps.pluginConnectionHolder.connection;
+    const productionShas = (builtins: Array<{ id: string; sha256: string; manifest?: { testOnly?: boolean } }>) =>
+      Object.fromEntries(builtins.filter((b) => !b.manifest?.testOnly).map((b) => [b.id, b.sha256]));
     const checks = await runDoctorChecks({
       dockerSocketPath: deps.dockerSocketPath,
       store,
       docker: deps.docker,
       probeNetwork: deps.probeNetwork,
+      orchestratorBuiltinShas: deps.builtinsDir
+        ? async () => productionShas(await readLocalBuiltins(deps.builtinsDir!))
+        : undefined,
+      pluginhostBuiltinShas: connection
+        ? async () => productionShas((await connection.call("builtins.list")) as Array<{ id: string; sha256: string; manifest?: { testOnly?: boolean } }>)
+        : undefined,
       detectWanIp: connection
         ? async () => {
             const result = (await connection.call("helper.wanIp")) as { ip?: string };

@@ -22,7 +22,7 @@ docker compose -f docker-compose.yml -f docker-compose.pebble.yml up -d --build
 sleep 10
 
 echo "==> Trusting every built-in, including dns-mock (Pebble-only, T4.7) and cert-letsencrypt-dns01"
-./wanfwctl plugin trust --builtin-all --yes >/dev/null
+./wanfwctl plugin trust --builtin-all --include-test-only --yes >/dev/null
 
 echo "==> Writing a framework doc bound to dns-mock (DNS-01 backend) + cert-letsencrypt-dns01 (issuer)"
 # The framework doc lives in wanfw_state now (T5.3, docs/t5.3-decisions.md

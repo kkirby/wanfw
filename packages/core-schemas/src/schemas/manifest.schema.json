@@ -20,6 +20,10 @@
     "runtime": { "type": "string", "enum": ["node22"] },
     "configSchema": { "type": "string" },
     "migrations": { "type": "string" },
+    "testOnly": {
+      "type": "boolean",
+      "description": "Test infrastructure only (e.g. dns-mock for the Pebble harness). Never trusted automatically, and never trusted by `wanfwctl init`."
+    },
     "capabilities": {
       "type": "array",
       "items": {

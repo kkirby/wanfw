@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { StateStore } from "./state-store/store.js";
 import { FakeDockerClient } from "./execute/fake-docker-client.js";
 import { PROXY_CONTAINER_NAME } from "./execute/proxy-container.js";
-import { runDoctorChecks, type DoctorCheck } from "./doctor.js";
+import { builtinConsistencyCheck, runDoctorChecks, type DoctorCheck } from "./doctor.js";
 
 function find(checks: DoctorCheck[], name: string): DoctorCheck {
   const c = checks.find((c) => c.name === name);
@@ -69,7 +69,45 @@ describe("runDoctorChecks (T5.4)", () => {
     const store = await freshStore();
     const checks = await runDoctorChecks({ store, docker: new FakeDockerClient() });
     expect(find(checks, "framework-doc").status).toBe("fail");
-    expect(checks).toHaveLength(2); // docker-socket + framework-doc only
+    expect(checks.map((c) => c.name)).toEqual(["docker-socket", "builtins", "framework-doc"]); // init-independent checks only
+  });
+
+  describe("builtins (orchestrator image vs pluginhost image vs trust)", () => {
+    it("skips when the orchestrator image ships no built-ins of its own", async () => {
+      const store = await freshStore();
+      expect(await builtinConsistencyCheck({ store })).toMatchObject({ status: "skip" });
+    });
+
+    it("passes when both images agree and every trusted built-in runs this image's bytes", async () => {
+      const store = await freshStore();
+      store.insertTrustRecord({ plugin_id: "deploy-docker", version: "0.1.0", sha256: "aaa", granted_caps_json: "[]", sig: "s", created_at: "t" });
+      const check = await builtinConsistencyCheck({
+        store,
+        orchestratorBuiltinShas: async () => ({ "deploy-docker": "aaa", "network-bridge": "bbb" }),
+        pluginhostBuiltinShas: async () => ({ "deploy-docker": "aaa", "network-bridge": "bbb" }),
+      });
+      expect(check.status).toBe("pass");
+    });
+
+    it("warns, naming the plugins and the fix, when only one image was rebuilt", async () => {
+      const store = await freshStore();
+      const check = await builtinConsistencyCheck({
+        store,
+        orchestratorBuiltinShas: async () => ({ "deploy-docker": "new" }),
+        pluginhostBuiltinShas: async () => ({ "deploy-docker": "old" }),
+      });
+      expect(check.status).toBe("warn");
+      expect(check.message).toMatch(/deploy-docker/);
+      expect(check.message).toMatch(/up -d --build/);
+    });
+
+    it("warns when a trusted built-in isn't running this image's bytes", async () => {
+      const store = await freshStore();
+      store.insertTrustRecord({ plugin_id: "dns-namecheap", version: "0.1.0", sha256: "stale", granted_caps_json: "[]", sig: "s", created_at: "t" });
+      const check = await builtinConsistencyCheck({ store, orchestratorBuiltinShas: async () => ({ "dns-namecheap": "current" }) });
+      expect(check.status).toBe("warn");
+      expect(check.message).toMatch(/dns-namecheap/);
+    });
   });
 
   it("framework-doc: pass once one is set", async () => {

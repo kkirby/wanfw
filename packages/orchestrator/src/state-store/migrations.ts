@@ -100,6 +100,27 @@ export const MIGRATIONS: Migration[] = [
       UPDATE ipam_allocations SET released_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE released_at IS NULL AND owner IS NULL;
     `,
   },
+  {
+    id: 3,
+    // One live trust record per plugin. Re-trusting a new version used to
+    // leave the old version's record live too; invocation then ran the
+    // lexicographically-last version's bundle while other code read the
+    // first, so "which code is trusted" depended on who was asking. Keep
+    // exactly the record invocation was already executing (the
+    // lexicographically greatest live version -- SQLite's text ordering,
+    // the same order listTrustRecords() returns) and soft-revoke the
+    // rest, so nothing silently switches code at upgrade. Grants are
+    // re-derived from that record's own manifest at boot
+    // (normalizeGrantsToTrustedManifests), since SQL can't read bundles.
+    sql: `
+      UPDATE trust_records SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE revoked_at IS NULL
+        AND version < (
+          SELECT MAX(t2.version) FROM trust_records t2
+          WHERE t2.plugin_id = trust_records.plugin_id AND t2.revoked_at IS NULL
+        );
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

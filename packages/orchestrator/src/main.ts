@@ -32,6 +32,7 @@ import { buildRealDockerClient } from "./execute/index.js";
 import { currentCertPaths, listCerts, readRenewalState, writeRenewalState } from "./certs/store.js";
 import { writePluginStatus } from "./status/plugin-status.js";
 import { inFlightInvocations } from "./trust/in-flight.js";
+import { autoRetrustBuiltins, normalizeGrantsToTrustedManifests } from "./trust/trust-flow.js";
 
 const log = createLogger("orchestrator");
 const paths = resolvePaths();
@@ -80,6 +81,41 @@ log.info("signing key ready", { publicKeyPem: signingKeyHolder.manager.getPublic
 
 const auditLog = new AuditLog(`${paths.stateDir}/audit.jsonl`, () => signingKeyHolder.manager);
 log.info("audit log ready", { path: `${paths.stateDir}/audit.jsonl` });
+
+// Boot-time trust maintenance, before anything can invoke a plugin (see
+// trust/trust-flow.ts for both): first repair grants left accumulated by
+// the old append-only trust semantics, then upgrade any built-in whose
+// bytes in this image differ from what's trusted -- so rebuilding the
+// images is all it takes to deploy a fixed built-in plugin.
+{
+  const trustDeps = {
+    store: stateStore,
+    signingKey: signingKeyHolder.manager,
+    auditLog,
+    stagingDir: paths.stagingDir,
+    bundlesDir: paths.bundlesDir,
+  };
+  try {
+    for (const repaired of await normalizeGrantsToTrustedManifests(trustDeps)) {
+      log.warn("plugin grants repaired to match the trusted manifest", { component: "trust", ...repaired });
+    }
+    for (const upgraded of await autoRetrustBuiltins(trustDeps, paths.builtinsDir)) {
+      log.info("built-in plugin upgraded to this image's version", {
+        component: "trust",
+        pluginId: upgraded.pluginId,
+        version: upgraded.version,
+        from: upgraded.from,
+        to: upgraded.to,
+        ...(upgraded.upgradeDiff ? { capabilityChanges: upgraded.upgradeDiff } : {}),
+      });
+    }
+  } catch (err) {
+    log.error("boot-time trust maintenance failed; continuing with the existing trust state", {
+      component: "trust",
+      error: (err as Error).message,
+    });
+  }
+}
 
 const heartbeatState: HeartbeatState = {
   current: { phase: "pending-init", ts: new Date().toISOString(), version: ORCHESTRATOR_VERSION },
@@ -205,6 +241,7 @@ const adminServer: Server = listenOnUnixSocket(
     // "let the client library figure it out."
     dockerSocketPath: paths.dockerSocketPath ?? "/var/run/docker.sock",
     probeNetwork: (mode, parent) => dockerClient.probeMacvlan(parent),
+    builtinsDir: paths.builtinsDir,
   }),
   paths.adminSocketPath,
   0o600,

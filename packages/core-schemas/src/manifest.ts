@@ -32,6 +32,8 @@ export interface Manifest {
   runtime: "node22";
   configSchema?: string;
   migrations?: string;
+  /** Test infrastructure only; never auto-trusted, never trusted by `wanfwctl init`. */
+  testOnly?: boolean;
   capabilities: ManifestCapability[];
   dependencies?: ManifestDependencies;
 }

@@ -129,14 +129,14 @@ wanfwctl plugin trust <id>@<sha256> --yes
 
 From that point, the plugin's grants live in `wanfw_state` (orchestrator-private, no shared volume) and every subsequent invocation is checked against exactly those grants. Untrusting (`wanfwctl plugin untrust <id> --yes`) makes any plan referencing it fail validation from then on. A tampered bundle -- one whose content no longer matches the hash it was trusted under -- is refused loudly at load time, not silently substituted.
 
-**Trust pins exact bytes, not "whatever's currently in the image."** Trusting a bundle (built-in or third-party) copies its content into `wanfw_bundles/<sha256>/`, and every invocation from then on runs that frozen copy, looked up by the plugin's *currently trusted* hash -- never the live pluginhost container's own files. This matters even for built-ins: rebuilding and restarting the orchestrator/pluginhost containers with new plugin code changes what's sitting in the image, but does **not** change what gets invoked, since the old hash is still what's trusted. After deploying any plugin code change (built-in or third-party), re-trust it:
+**Trust pins exact bytes, not "whatever's currently in the image."** Trusting a bundle copies its content into `wanfw_bundles/<sha256>/`, and every invocation from then on runs that frozen copy, looked up by the plugin's *currently trusted* hash. Trusting **replaces**: a plugin has exactly one live trust record, and its live grants are exactly the trusted manifest's capabilities -- re-trusting a new version revokes every grant the new manifest no longer declares (shown as an upgrade diff: added, removed, and scope-changed capabilities).
+
+- **Built-ins** upgrade automatically: the orchestrator re-trusts any built-in whose bytes in its own image differ from the trusted copy, at every boot (see the operator guide's update section). Rebuilding the images is enough.
+- **Third-party plugins** need an explicit re-trust after you change them -- stage the new bundle, then trust its new hash:
 
 ```sh
-wanfwctl plugin trust --builtin-all --yes   # built-ins: re-pulls current bytes from the pluginhost, upgrades in place
-wanfwctl plugin trust <id>@<new-sha256> --yes   # third-party: stage the new bundle first, then trust its new hash
+wanfwctl plugin trust <id>@<new-sha256> --yes
 ```
-
-`plugin trust` upserts by `(plugin_id, version)`, so re-trusting an already-trusted id with new content updates the trusted hash in place (shown as an `upgradeDiff` if the granted capabilities changed) -- it does not require untrusting first.
 
 ## 7. Testing your plugin
 
