@@ -75,14 +75,20 @@ export async function buildComposedSchema(store: StateStore, bundlesDir: string)
   }
 
   const serviceSchema = structuredClone(CORE_SCHEMAS.service) as {
-    properties: { deploy: { properties?: Record<string, JsonValue>; additionalProperties?: boolean } };
+    properties: { deploy: { properties?: Record<string, JsonValue>; required?: string[]; additionalProperties?: JsonValue } };
   };
 
   if (deployConfigSchema && typeof deployConfigSchema === "object" && "properties" in deployConfigSchema) {
-    const deploySchemaProps = (deployConfigSchema as { properties?: Record<string, JsonValue> }).properties ?? {};
+    const plugin = deployConfigSchema as { properties?: Record<string, JsonValue>; required?: string[]; additionalProperties?: JsonValue };
+    const core = serviceSchema.properties.deploy;
+    // The plugin's `required` and `additionalProperties` are part of its
+    // contract too: merging only `properties` let a service with no image
+    // pass tier1's form and core validation, then fail in PLAN.
     serviceSchema.properties.deploy = {
-      ...serviceSchema.properties.deploy,
-      properties: { plugin: { type: "string" }, ...deploySchemaProps },
+      ...core,
+      properties: { plugin: { type: "string" }, ...(plugin.properties ?? {}) },
+      required: [...new Set([...(core.required ?? []), ...(plugin.required ?? [])])],
+      ...(plugin.additionalProperties !== undefined ? { additionalProperties: plugin.additionalProperties } : {}),
     };
   }
 

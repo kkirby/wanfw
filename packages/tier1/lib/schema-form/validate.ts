@@ -25,9 +25,22 @@ export function validateDocument(schema: JsonSchemaLike, data: unknown): FormVal
   const errorsByPath: Record<string, string[]> = {};
   if (!valid) {
     for (const err of validateFn.errors ?? []) {
-      const path = err.instancePath.replace(/^\//, "").replace(/\//g, ".") || "(root)";
+      const base = err.instancePath.replace(/^\//, "").replace(/\//g, ".");
+      // Ajv reports a missing property at its PARENT's path ("must have
+      // required property 'image'" at "/deploy"), and an unknown property
+      // likewise -- attach those to the field itself, where the form can
+      // actually show them; everything else stays at its own path.
+      const params = err.params as { missingProperty?: string; additionalProperty?: string };
+      const child = err.keyword === "required" ? params.missingProperty : err.keyword === "additionalProperties" ? params.additionalProperty : undefined;
+      const path = (child ? (base ? `${base}.${child}` : child) : base) || "(root)";
+      const message =
+        err.keyword === "required"
+          ? "is required"
+          : err.keyword === "additionalProperties"
+            ? "isn't a recognized setting"
+            : err.message ?? "invalid";
       errorsByPath[path] ??= [];
-      errorsByPath[path].push(err.message ?? "invalid");
+      if (!errorsByPath[path].includes(message)) errorsByPath[path].push(message);
     }
   }
   return { valid: Boolean(valid), errorsByPath };

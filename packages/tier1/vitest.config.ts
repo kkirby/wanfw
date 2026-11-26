@@ -2,6 +2,8 @@ import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 
 export default defineConfig({
+  // tsconfig keeps `jsx: preserve` for Next; component tests need esbuild to compile JSX itself.
+  esbuild: { jsx: "automatic" },
   test: {
     alias: {
       // "server-only" throws by design when imported outside Next's

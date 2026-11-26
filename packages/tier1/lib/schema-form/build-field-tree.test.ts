@@ -16,12 +16,15 @@ const deployDockerConfigSchema = JSON.parse(
   readFileSync(join(__dirname, "../../../../plugins/deploy-docker/config-schema.json"), "utf8"),
 ) as JsonSchemaLike;
 
-/** Mirrors packages/orchestrator/src/composed-schema/compose.ts's real merge exactly (spec.deploy anchor = core + bound deploy plugin's properties). */
-function composedServiceSchema(): JsonSchemaLike {
-  const serviceSchema = structuredClone(CORE_SCHEMAS.service) as JsonSchemaLike;
-  serviceSchema.properties!.deploy = {
-    ...serviceSchema.properties!.deploy,
+/** Mirrors packages/orchestrator/src/composed-schema/compose.ts's real merge (spec.deploy anchor = core + the bound deploy plugin's properties, required, and additionalProperties). */
+function composedServiceSchema(): JsonSchemaLike & { properties: Record<string, JsonSchemaLike & { required?: string[] }> } {
+  const serviceSchema = structuredClone(CORE_SCHEMAS.service) as JsonSchemaLike & { properties: Record<string, JsonSchemaLike & { required?: string[] }> };
+  const core = serviceSchema.properties.deploy!;
+  serviceSchema.properties.deploy = {
+    ...core,
     properties: { plugin: { type: "string" }, ...deployDockerConfigSchema.properties },
+    required: [...new Set([...(core.required ?? []), ...(deployDockerConfigSchema.required ?? [])])],
+    additionalProperties: deployDockerConfigSchema.additionalProperties,
   };
   return serviceSchema;
 }
@@ -104,5 +107,16 @@ describe("buildFieldTree (T3.13, §5.5 composed schema)", () => {
     expect(result.errorsByPath["deploy.mounts"]).toBeDefined(); // wrong type, merged in from the deploy-docker plugin's own schema
     expect(result.errorsByPath["expose.backendPort"]).toBeDefined(); // exceeds maximum
     expect(result.errorsByPath["expose.backendProtocol"]).toBeDefined(); // not in enum
+  });
+
+  it("validateDocument puts a missing required field's error ON that field (Ajv reports it at the parent), and flags unknown settings", () => {
+    const result = validateDocument(composedServiceSchema(), {
+      deploy: { plugin: "deploy-docker", bogus: 1 },
+      expose: { hostname: "a.example.tld", backendPort: 80 },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.errorsByPath["deploy.image"]).toEqual(["is required"]);
+    expect(result.errorsByPath["deploy.bogus"]).toEqual(["isn't a recognized setting"]);
+    expect(result.errorsByPath["deploy"]).toBeUndefined();
   });
 });

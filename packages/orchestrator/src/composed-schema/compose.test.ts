@@ -77,6 +77,22 @@ describe("buildComposedSchema", () => {
     expect(deployAnchor.plugin).toEqual({ type: "string" });
   });
 
+  it("keeps the deploy plugin's required fields and additionalProperties:false (a service with no image must not pass validation)", async () => {
+    const store = await makeStore();
+    const bundlesDir = await tempDir();
+    store.insertTrustRecord({ plugin_id: "deploy-docker", version: "0.1.0", sha256: "s", granted_caps_json: "[]", sig: "sig", created_at: "t" });
+    await makeTrustedBundle(
+      bundlesDir,
+      "s",
+      { id: "deploy-docker", types: ["deploy"], configSchema: "config.schema.json" },
+      { type: "object", properties: { image: { type: "string" } }, required: ["plugin", "image"], additionalProperties: false },
+    );
+    const composed = await buildComposedSchema(store, bundlesDir);
+    const deploy = (composed.service as { properties: { deploy: { required?: string[]; additionalProperties?: unknown } } }).properties.deploy;
+    expect(deploy.required).toEqual(expect.arrayContaining(["plugin", "image"]));
+    expect(deploy.additionalProperties).toBe(false);
+  });
+
   it("mounts a non-deploy plugin's configSchema at its own plugins/<id> anchor, not spec.deploy", async () => {
     const store = await makeStore();
     const bundlesDir = await tempDir();
