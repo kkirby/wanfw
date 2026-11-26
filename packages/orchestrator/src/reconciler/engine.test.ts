@@ -9,11 +9,20 @@ function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
   return { promise, resolve };
 }
 
+/** A load stage that yields a desired state WITH a framework doc -- the post-init case. */
+const loadInitialized: NamedStage = {
+  name: "load",
+  run: async (ctx) => {
+    ctx.desiredState = { framework: { spec: {} }, services: new Map() } as never;
+    return { ok: true };
+  },
+};
+
 describe("ReconcileEngine", () => {
   it("runs every stage in order on a successful pipeline and reports phase=live", async () => {
     const order: string[] = [];
     const stages: NamedStage[] = [
-      { name: "load", run: async () => (order.push("load"), { ok: true }) },
+      { name: "load", run: async (ctx) => (order.push("load"), loadInitialized.run(ctx)) },
       { name: "resolve", run: async () => (order.push("resolve"), { ok: true }) },
       { name: "plan", run: async () => (order.push("plan"), { ok: true }) },
     ];
@@ -68,6 +77,7 @@ describe("ReconcileEngine", () => {
 
   it("reports phase=degraded (with the reason) when every stage succeeds but a stage flags ctx.degraded (T4.6)", async () => {
     const stages: NamedStage[] = [
+      loadInitialized,
       {
         name: "renewal",
         run: async (ctx) => {
@@ -143,5 +153,47 @@ describe("ReconcileEngine", () => {
     await engine.trigger("b");
 
     expect(engine.getRunCount()).toBe(2);
+  });
+
+  it("reports phase=pending-init -- not live -- for a successful run with no framework document (pre-init)", async () => {
+    const outcomes: ReconcileOutcome[] = [];
+    const engine = new ReconcileEngine({
+      stages: [{ name: "load", run: async () => ({ ok: true }) }],
+      log: createLogger("test"),
+      onOutcome: (o) => outcomes.push(o),
+    });
+    await engine.trigger("boot");
+    expect(outcomes[0]?.phase).toBe("pending-init");
+  });
+
+  it("reports runCount, timing, and every trigger coalesced into the run", async () => {
+    const gate = deferred<void>();
+    let runs = 0;
+    const outcomes: ReconcileOutcome[] = [];
+    const engine = new ReconcileEngine({
+      stages: [
+        {
+          name: "load",
+          run: async (ctx) => {
+            runs += 1;
+            if (runs === 1) await gate.promise;
+            return loadInitialized.run(ctx);
+          },
+        },
+      ],
+      log: createLogger("test"),
+      onOutcome: (o) => outcomes.push(o),
+    });
+    const first = engine.trigger("boot");
+    void engine.trigger("timer");
+    void engine.trigger("nudge");
+    gate.resolve();
+    await first;
+
+    expect(outcomes.map((o) => [o.runCount, o.triggers])).toEqual([
+      [1, ["boot"]],
+      [2, ["timer", "nudge"]],
+    ]);
+    expect(Date.parse(outcomes[1]!.completedAt)).toBeGreaterThanOrEqual(Date.parse(outcomes[1]!.startedAt));
   });
 });

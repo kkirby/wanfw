@@ -6,9 +6,18 @@ export type FrameworkPhase = "pending-init" | "reconciling" | "live" | "degraded
 
 export interface FrameworkStatus {
   phase: FrameworkPhase;
+  /** Heartbeat time -- refreshed every tick, so it says the orchestrator is alive, NOT when it last reconciled (see lastRunAt). */
   ts: string;
   version: string;
   lastError?: { stage: string; plugin?: string; message: string };
+  /** When the most recent reconcile run finished. Absent until the first run completes. */
+  lastRunAt?: string;
+  /** When a run last finished without error (phase live or degraded). */
+  lastSuccessAt?: string;
+  /** Reconcile runs since the orchestrator started. */
+  runCount?: number;
+  /** What triggered the most recent run (coalesced sources, e.g. "timer,nudge"). */
+  lastTrigger?: string;
 }
 
 export interface HeartbeatState {

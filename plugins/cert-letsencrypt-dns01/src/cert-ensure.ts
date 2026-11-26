@@ -18,7 +18,11 @@ import { generateCsr, type CertificateKeyPair } from "./csr.js";
 
 const ACCOUNT_KEY_SECRET_NAME = "cert-letsencrypt-dns01/acme-account-key";
 const POLL_INTERVAL_MS = 2000;
-const POLL_TIMEOUT_MS = 10 * 60 * 1000; // §9: propagation poll capped at 10 min; reused as the general authorization/order poll cap
+// Poll caps, sized so one single-name order fits inside the orchestrator's
+// 15-minute cert.ensure wall clock (orchestrator/src/trust/limits.ts): if
+// the child is killed mid-flight its own `finally` cleanup never runs.
+const PROPAGATION_TIMEOUT_MS = 8 * 60 * 1000; // §9: DNS-01 TXT propagation
+const POLL_TIMEOUT_MS = 3 * 60 * 1000; // ACME authorization / order status polls
 
 export interface DnsRecord {
   type: string;
@@ -109,7 +113,7 @@ async function waitForPropagation(
 ): Promise<void> {
   const now = deps.now ?? Date.now;
   const start = now();
-  const deadline = start + POLL_TIMEOUT_MS;
+  const deadline = start + PROPAGATION_TIMEOUT_MS;
   while (now() < deadline) {
     const values = await deps.resolveTxt(recordName);
     void deps.dnsQuery(recordName, "TXT", values); // advisory logging only, per §6.6
@@ -117,11 +121,11 @@ async function waitForPropagation(
     report({
       phase: "working",
       currentStep: "dns-propagation",
-      message: `waiting for TXT '${recordName}': ${Math.round((now() - start) / 1000)}s / ${POLL_TIMEOUT_MS / 1000}s`,
+      message: `waiting for TXT '${recordName}': ${Math.round((now() - start) / 1000)}s / ${PROPAGATION_TIMEOUT_MS / 1000}s`,
     });
     await deps.sleep(POLL_INTERVAL_MS);
   }
-  throw new Error(`DNS-01 TXT record for '${recordName}' never propagated within ${POLL_TIMEOUT_MS}ms`);
+  throw new Error(`DNS-01 TXT record for '${recordName}' never propagated within ${PROPAGATION_TIMEOUT_MS / 1000}s`);
 }
 
 async function pollUntilDone<T extends { status: string }>(

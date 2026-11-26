@@ -359,4 +359,22 @@ describe("StateStore", () => {
       expect(store.allocateIp("macvlan", "shared-proxy")).toBe(ip);
     });
   });
+
+  describe("pruneJournal", () => {
+    it("keeps only the newest rows, deleting at most one batch per call", () => {
+      const { store } = openTestStore();
+      for (let i = 0; i < 25; i++) {
+        store.appendJournal({ plan_id: "p", step: `s${i}`, payload_json: "{}", result: "{}", ts: "t" });
+      }
+      expect(store.pruneJournal(10, 8)).toBe(8);
+      expect(store.pruneJournal(10, 8)).toBe(7);
+      expect(store.pruneJournal(10, 8)).toBe(0);
+      const steps = (store.db.prepare("SELECT step FROM journal ORDER BY id").all() as Array<{ step: string }>).map((r) => r.step);
+      expect(steps).toEqual(Array.from({ length: 10 }, (_, i) => `s${i + 15}`));
+    });
+
+    it("is a no-op on an empty journal", () => {
+      expect(openTestStore().store.pruneJournal(10)).toBe(0);
+    });
+  });
 });

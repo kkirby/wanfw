@@ -16,7 +16,7 @@ export function listenPluginSocket(
   socketPath: string,
   log: Logger,
   registerMethods: (connection: JsonRpcConnection) => void,
-  onDisconnect?: () => void,
+  onDisconnect?: (connection: JsonRpcConnection) => void,
 ): Server {
   const dir = dirname(socketPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -30,7 +30,7 @@ export function listenPluginSocket(
     registerMethods(connection);
     socket.on("close", () => {
       log.info("pluginhost disconnected", { socketPath });
-      onDisconnect?.();
+      onDisconnect?.(connection);
     });
   });
 

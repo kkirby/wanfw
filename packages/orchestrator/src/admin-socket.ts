@@ -14,6 +14,7 @@ import {
   type TrustFlowDeps,
   type BundleFile,
   invokeTrustedPlugin,
+  limitsForTask,
 } from "./trust/index.js";
 import type { Manifest } from "@wanfw/core-schemas";
 import { publishComposedSchema } from "./composed-schema/index.js";
@@ -340,7 +341,7 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
     const { task, input, limits } = (body ?? {}) as {
       task?: string;
       input?: unknown;
-      limits?: { wallMs: number; memMb: number; cpuSeconds: number };
+      limits?: { wallMs?: number; memMb?: number; cpuSeconds?: number };
     };
     if (!task) {
       return { status: 400, body: { error: "usage", message: "task is required" } };
@@ -352,8 +353,7 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
         params.id!,
         task,
         input ?? {},
-        // See wanfwctl's cli.ts for the memMb floor rationale (V8 startup cost, host-dependent).
-        limits ?? { wallMs: 30_000, memMb: 1536, cpuSeconds: 30 },
+        limitsForTask(task, limits),
       );
       return { status: 200, body: result };
     } catch (err) {

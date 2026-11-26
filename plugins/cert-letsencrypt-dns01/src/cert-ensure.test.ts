@@ -210,7 +210,7 @@ describe("certEnsure (cert.ensure task, §9 DNS-01 flow)", () => {
       resolveTxt: async () => [], // never propagates
       now: (() => {
         let t = 0;
-        // advance past POLL_TIMEOUT_MS (10 min) on the very first check inside waitForPropagation's loop
+        // advance past PROPAGATION_TIMEOUT_MS (8 min) on the very first check inside waitForPropagation's loop
         return () => (t += 11 * 60 * 1000);
       })(),
     });

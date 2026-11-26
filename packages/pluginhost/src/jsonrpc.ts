@@ -65,12 +65,31 @@ export class JsonRpcConnection {
     this.methods.set(name, handler);
   }
 
-  async call(method: string, params?: unknown): Promise<unknown> {
+  /**
+   * Sends a request and resolves with its result. `timeoutMs` bounds how
+   * long the caller waits for a response: without it, a peer that never
+   * answers (a wedged pluginhost) left the call -- and the single-flight
+   * reconcile waiting on it -- pending forever. A late response after a
+   * timeout is dropped.
+   */
+  async call(method: string, params?: unknown, options: { timeoutMs?: number } = {}): Promise<unknown> {
     if (this.closed) throw new Error("connection closed");
     const id = randomUUID();
     const request: JsonRpcRequest = { jsonrpc: "2.0", id, method, params };
     const promise = new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      let timer: NodeJS.Timeout | undefined;
+      const settle = <T>(fn: (v: T) => void) => (v: T) => {
+        if (timer) clearTimeout(timer);
+        fn(v);
+      };
+      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      if (options.timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          if (this.pending.delete(id)) {
+            reject(new Error(`no response to '${method}' within ${options.timeoutMs}ms`));
+          }
+        }, options.timeoutMs);
+      }
     });
     writeNdjson(this.writable, request);
     return promise;

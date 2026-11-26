@@ -365,6 +365,11 @@ export async function runInit(deps: InitDeps): Promise<number> {
     },
   };
 
+  // Runs counted before the framework doc exists: only a run that finishes
+  // AFTER this is the "initial reconcile" -- an earlier one (the boot run,
+  // pre-init) proves nothing about the proxy.
+  const runsBefore = await readRunCount(deps.adminSocketPath);
+
   deps.stdout("\nWriting the framework document...");
   const frameworkRes = await adminRequest(deps.adminSocketPath, "POST", "/framework", framework);
   if (frameworkRes.status < 200 || frameworkRes.status >= 300) {
@@ -373,17 +378,32 @@ export async function runInit(deps: InitDeps): Promise<number> {
   }
 
   deps.stdout("Waiting for the initial reconcile to bring the proxy up (up to 30s)...");
-  let live = false;
+  let outcome: "up" | "failed" | "pending" = "pending";
+  let failure: string | undefined;
   for (let i = 0; i < 15; i++) {
     await sleep(2000);
     const statusRes = await adminRequest(deps.adminSocketPath, "GET", "/status");
-    const phase = (statusRes.body as { phase?: string }).phase;
-    if (phase === "live" || phase === "degraded") {
-      live = true;
+    const body = statusRes.body as { phase?: string; runCount?: number; lastError?: { stage?: string; message?: string } };
+    // An orchestrator that predates runCount reports none; fall back to the phase alone.
+    const fresh = body.runCount === undefined || body.runCount > runsBefore;
+    if (!fresh) continue;
+    if (body.phase === "live" || body.phase === "degraded") {
+      outcome = "up";
+      break;
+    }
+    if (body.phase === "error") {
+      outcome = "failed";
+      failure = body.lastError ? `${body.lastError.stage ?? "?"}: ${body.lastError.message ?? "unknown error"}` : "unknown error";
       break;
     }
   }
-  deps.stdout(live ? "  proxy is up." : "  still reconciling -- check `wanfwctl status` shortly.");
+  deps.stdout(
+    outcome === "up"
+      ? "  proxy is up."
+      : outcome === "failed"
+        ? `  the initial reconcile FAILED -- ${failure}\n  Fix that, then check \`wanfwctl status\` / \`wanfwctl doctor\`.`
+        : "  still reconciling -- check `wanfwctl status` shortly.",
+  );
 
   deps.stdout("\nDetecting WAN IP...");
   const wanIpRes = await adminRequest(deps.adminSocketPath, "GET", "/network/wan-ip").catch(() => undefined);
@@ -441,4 +461,13 @@ function deriveNetworkDraft(existingSpec: Record<string, unknown> | undefined): 
     reservedCidr: macvlan.reservedCidr,
     gateway: macvlan.gateway,
   };
+}
+
+async function readRunCount(adminSocketPath: string): Promise<number> {
+  try {
+    const res = await adminRequest(adminSocketPath, "GET", "/status");
+    return (res.body as { runCount?: number }).runCount ?? 0;
+  } catch {
+    return 0;
+  }
 }

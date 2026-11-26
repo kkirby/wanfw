@@ -29,6 +29,7 @@ describe("runInit (T5.3 wizard)", () => {
     existingFramework?: unknown;
     wanIp?: string | null;
     statusOk?: string;
+    lastError?: { stage: string; message: string };
     probeMacvlan?: { ok: boolean; reason?: string } | Array<{ ok: boolean; reason?: string }>;
     existingSecretNames?: string[];
   }) {
@@ -60,7 +61,12 @@ describe("runInit (T5.3 wizard)", () => {
       calls.push({ method: "POST", path: "/framework", body });
       return { status: 200, body: { set: true } };
     });
-    router.register("GET", "/status", async () => ({ status: 200, body: { phase: overrides?.statusOk ?? "live" } }));
+    // Each /status read reports one more completed run, like a live orchestrator reconciling in the background.
+    let runCount = 0;
+    router.register("GET", "/status", async () => {
+      runCount += 1;
+      return { status: 200, body: { phase: overrides?.statusOk ?? "live", runCount, ...(overrides?.lastError ? { lastError: overrides.lastError } : {}) } };
+    });
     router.register("GET", "/network/wan-ip", async () => ({ status: 200, body: { ip: overrides?.wanIp === undefined ? "203.0.113.5" : overrides.wanIp } }));
     router.register("POST", "/operator-info", async ({ body }) => {
       calls.push({ method: "POST", path: "/operator-info", body });
@@ -426,5 +432,14 @@ describe("runInit (T5.3 wizard)", () => {
     const code = await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
     expect(code).toBe(0);
     expect(out.lines.some((l) => l.includes("could not detect WAN IP"))).toBe(true);
+  });
+
+  it("reports the initial reconcile's real error instead of claiming the proxy is up", async () => {
+    const { socketPath, statusDir } = await bootFakeAdmin({ statusOk: "error", lastError: { stage: "plan", message: "pluginhost unreachable" } });
+    const out = captureOutput();
+    const prompt = scriptedPrompt(["example.tld", "ops@example.tld", "u", "un", "k", "n"]);
+    await runInit({ adminSocketPath: socketPath, stdout: out.stdout, stderr: out.stderr, prompt, statusDir, sleep: async () => {} });
+    expect(out.lines.some((l) => l.includes("proxy is up"))).toBe(false);
+    expect(out.lines.some((l) => l.includes("FAILED") && l.includes("plan: pluginhost unreachable"))).toBe(true);
   });
 });

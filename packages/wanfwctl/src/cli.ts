@@ -274,8 +274,8 @@ export function buildProgram(deps: CliDeps): Command {
   plugin
     .command("invoke <id> <task> [inputJson]")
     .description("Manually invoke a trusted plugin's task (debugging aid; the reconciler does this automatically from T3.x)")
-    .option("--wall-ms <n>", "wall-clock timeout in milliseconds", (v) => parseInt(v, 10), 30000)
-    .action(async (id: string, task: string, inputJson: string | undefined, opts: { wallMs: number }) => {
+    .option("--wall-ms <n>", "wall-clock timeout in milliseconds (default: the orchestrator's per-task limit, e.g. 15 min for cert.ensure)", (v) => parseInt(v, 10))
+    .action(async (id: string, task: string, inputJson: string | undefined, opts: { wallMs?: number }) => {
       let input: unknown = {};
       if (inputJson) {
         try {
@@ -290,17 +290,9 @@ export function buildProgram(deps: CliDeps): Command {
         deps,
         "POST",
         `/plugins/${encodeURIComponent(id)}/invoke`,
-        // memMb floor: V8 reserves a large CodeRange/heap arena at startup
-        // regardless of actual usage, so any limit much below this kills
-        // even a completely idle Node process under Linux prlimit --as
-        // before it can do anything (discovered empirically in T2.6). The
-        // safe floor is host/kernel-dependent -- 768MB was enough on the
-        // dev machine T2.6 was built on, but GitHub Actions' ubuntu-latest
-        // runner needs more (same SharedHeapDeserializer OOM, discovered via
-        // "connection closed" invoke failures in `m1-plugin-runtime.sh`
-        // under CI, T6.6-era); 1536MB matches the floor pluginhost's own
-        // unit tests already raised to for the same reason.
-        { task, input, limits: { wallMs: opts.wallMs, memMb: 1536, cpuSeconds: 30 } },
+        // Limits default to the orchestrator's own per-task table
+        // (orchestrator/src/trust/limits.ts); only an explicit --wall-ms is sent.
+        { task, input, ...(opts.wallMs !== undefined ? { limits: { wallMs: opts.wallMs } } : {}) },
         (body) => {
           deps.stdout(JSON.stringify(body, null, 2));
         },

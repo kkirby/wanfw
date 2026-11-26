@@ -4,6 +4,7 @@ import type { AuditLog } from "../audit-log.js";
 import type { PluginConnectionHolder } from "../admin-socket.js";
 import { TrustFlowError } from "./trust-flow.js";
 import { inFlightInvocations, type InFlightInvocations } from "./in-flight.js";
+import { rpcTimeoutFor } from "./limits.js";
 
 export interface InvokeLimits {
   wallMs: number;
@@ -18,6 +19,15 @@ export interface InvokePluginDeps {
   bundlesDir: string;
   /** Defaults to the process-wide registry the host API dispatcher checks. */
   inFlight?: InFlightInvocations;
+  /**
+   * Which completed invocations get a `plugin.invoke` audit entry: "all"
+   * (default -- manual `wanfwctl plugin invoke` and admin-socket calls), or
+   * "failures" (the reconcile pipeline's routine calls: several per
+   * minute forever otherwise, burying the entries that matter in a log
+   * that's read back whole at every boot). Refusals (`plugin.invoke.refused`)
+   * are always audited.
+   */
+  auditInvocations?: "all" | "failures";
 }
 
 export interface InvocationOutcome {
@@ -56,20 +66,18 @@ export async function invokeTrustedPlugin(
   inFlight.begin(invocationId, pluginId);
 
   try {
-    const result = (await connection.call("invoke", {
-      invocationId,
-      pluginId,
-      bundleHash: latest.sha256,
-      bundleDir,
-      task,
-      input,
-      limits,
-    })) as InvocationOutcome;
+    const result = (await connection.call(
+      "invoke",
+      { invocationId, pluginId, bundleHash: latest.sha256, bundleDir, task, input, limits },
+      { timeoutMs: rpcTimeoutFor(limits) },
+    )) as InvocationOutcome;
 
-    deps.auditLog.append({
-      type: "plugin.invoke",
-      details: { pluginId, task, ok: result.ok, ...(result.error ? { error: result.error } : {}) },
-    });
+    if ((deps.auditInvocations ?? "all") === "all" || !result.ok) {
+      deps.auditLog.append({
+        type: "plugin.invoke",
+        details: { pluginId, task, ok: result.ok, ...(result.error ? { error: result.error } : {}) },
+      });
+    }
     return result;
   } catch (err) {
     const message = (err as Error).message;

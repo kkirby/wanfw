@@ -133,6 +133,8 @@ const pluginInvoker = buildRealPluginInvoker({
 });
 
 const gateSnapshotHolder: GateSnapshotHolder = { services: new Map() };
+/** The reconcile journal keeps roughly the last day of execute/observe steps; older rows are pruned in batches after each run. */
+const JOURNAL_KEEP_ROWS = 50_000;
 const dockerClient = buildRealDockerClient(paths.dockerSocketPath);
 const rolesHolder: FrameworkRolesHolder = { roles: {} };
 
@@ -176,25 +178,24 @@ const reconcileEngine = new ReconcileEngine({
   ],
   log,
   onOutcome: (outcome) => {
+    const succeeded = outcome.phase === "live" || outcome.phase === "degraded";
     heartbeatState.current = {
       phase: outcome.phase,
       ts: outcome.completedAt,
       version: heartbeatState.current.version,
       lastError: outcome.lastError, // cleared (undefined) on a successful outcome, not carried over
+      lastRunAt: outcome.completedAt,
+      lastSuccessAt: succeeded ? outcome.completedAt : heartbeatState.current.lastSuccessAt,
+      runCount: outcome.runCount,
+      lastTrigger: outcome.triggers.join(","),
     };
+    try {
+      stateStore.pruneJournal(JOURNAL_KEEP_ROWS);
+    } catch (err) {
+      log.warn("journal prune failed", { error: (err as Error).message });
+    }
   },
 });
-
-const desiredStateWatcher = watchDesiredState(paths.desiredDir, () => void reconcileEngine.trigger("desired-state-change"));
-await reconcileEngine.trigger("boot");
-
-// 60s timer trigger (§7): catches drift the watcher might miss (e.g. some
-// mount types don't propagate inotify events reliably) and will eventually
-// pick up cert-renewal-adjacent time-based conditions once T4.6 exists.
-const timerTrigger = setInterval(() => void reconcileEngine.trigger("timer"), 60_000);
-
-await publishComposedSchema(stateStore, paths.bundlesDir, paths.statusDir);
-log.info("composed schema published", { path: `${paths.statusDir}/schema.json` });
 
 const statusServer: Server = listenOnUnixSocket(
   buildStatusSocketRouter(heartbeatState, nudgeState, {
@@ -261,18 +262,55 @@ const hostApiDispatch = buildHostApiDispatcher({
   writePluginStatus: (doc) => writePluginStatus(paths.statusDir, doc),
   inFlight: inFlightInvocations,
 });
+let markPluginhostConnected: () => void = () => {};
+const pluginhostConnected = new Promise<void>((resolve) => (markPluginhostConnected = resolve));
 const pluginServer = listenPluginSocket(
   paths.pluginSocketPath,
   log,
   (connection: JsonRpcConnection) => {
     connection.registerMethod("host.call", hostApiDispatch);
     pluginConnectionHolder.connection = connection;
+    markPluginhostConnected();
   },
-  () => {
-    pluginConnectionHolder.connection = undefined;
+  (connection: JsonRpcConnection) => {
+    // Only forget the connection if it's the one that closed: a pluginhost
+    // restart can connect anew before the old socket's close fires, and
+    // clearing unconditionally then left the orchestrator with no
+    // connection at all ("pluginhost unreachable") until the next reconnect.
+    if (pluginConnectionHolder.connection === connection) pluginConnectionHolder.connection = undefined;
   },
 );
 log.info("plugin socket listening", { path: paths.pluginSocketPath });
+
+// Boot reconcile only once everything it (and its operators) need is up.
+// It used to run before the plugin socket even existed -- so every restart
+// with a framework doc reported `error: pluginhost unreachable` until the
+// next 60s tick -- and before the status/admin sockets opened, so tier1
+// and wanfwctl saw "orchestrator unreachable" for as long as the first
+// run took. Now: sockets open first, then wait (bounded) for the
+// pluginhost to dial in, then reconcile.
+const PLUGINHOST_CONNECT_WAIT_MS = 30_000;
+const connectedInTime = await Promise.race([
+  pluginhostConnected.then(() => true),
+  new Promise<boolean>((resolve) => setTimeout(() => resolve(false), PLUGINHOST_CONNECT_WAIT_MS).unref()),
+]);
+if (!connectedInTime) {
+  log.warn("pluginhost has not connected yet; reconciling anyway (plugin-backed stages will fail until it does)", {
+    waitedMs: PLUGINHOST_CONNECT_WAIT_MS,
+  });
+}
+
+// Published before the first reconcile so tier1's service form works while it runs.
+await publishComposedSchema(stateStore, paths.bundlesDir, paths.statusDir);
+log.info("composed schema published", { path: `${paths.statusDir}/schema.json` });
+
+const desiredStateWatcher = watchDesiredState(paths.desiredDir, () => void reconcileEngine.trigger("desired-state-change"));
+await reconcileEngine.trigger("boot");
+
+// 60s timer trigger (§7): catches drift the watcher might miss (e.g. some
+// mount types don't propagate inotify events reliably) and time-based
+// conditions like cert renewal windows.
+const timerTrigger = setInterval(() => void reconcileEngine.trigger("timer"), 60_000);
 
 function shutdown(signal: string): void {
   log.info("shutting down", { signal });

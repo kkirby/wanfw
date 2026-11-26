@@ -29,6 +29,7 @@ export class ReconcileEngine {
   private runningPromise: Promise<void> | null = null;
   private pendingRerun = false;
   private runCount = 0;
+  private pendingSources: string[] = [];
 
   constructor(options: ReconcileEngineOptions) {
     this.stages = options.stages;
@@ -43,6 +44,7 @@ export class ReconcileEngine {
   /** Schedules a reconcile. Safe to call from any trigger source, any number of times. */
   trigger(source: string): Promise<void> {
     this.log.info("reconcile triggered", { source });
+    this.pendingSources.push(source);
     if (this.runningPromise) {
       this.pendingRerun = true;
       return this.runningPromise;
@@ -59,6 +61,8 @@ export class ReconcileEngine {
 
   private async runOnce(): Promise<void> {
     this.runCount += 1;
+    const triggers = this.pendingSources.splice(0);
+    const startedAt = new Date().toISOString();
     const ctx: ReconcileRunContext = {};
     let lastError: StageError | undefined;
 
@@ -80,12 +84,20 @@ export class ReconcileEngine {
     // fewer than ESCALATE_WITHIN_DAYS left) via ctx.degraded/ctx.degradedReason
     // without failing the pipeline -- everything still reconciled
     // successfully, it's just running on borrowed time.
+    //
+    // A successful run with no framework document at all is pre-init, not
+    // "live" -- every stage no-ops without one, and reporting `live` here
+    // made `wanfwctl init` announce "proxy is up" before anything existed.
     const degraded = !lastError && ctx.degraded === true;
+    const preInit = !lastError && !(ctx.desiredState as { framework?: unknown } | undefined)?.framework;
+    const base = { startedAt, completedAt: new Date().toISOString(), runCount: this.runCount, triggers };
     const outcome: ReconcileOutcome = lastError
-      ? { phase: "error", lastError, completedAt: new Date().toISOString() }
-      : degraded
-        ? { phase: "degraded", lastError: ctx.degradedReason as StageError, completedAt: new Date().toISOString() }
-        : { phase: "live", completedAt: new Date().toISOString() };
+      ? { ...base, phase: "error", lastError }
+      : preInit
+        ? { ...base, phase: "pending-init" }
+        : degraded
+          ? { ...base, phase: "degraded", lastError: ctx.degradedReason as StageError }
+          : { ...base, phase: "live" };
 
     this.onOutcome?.(outcome);
   }

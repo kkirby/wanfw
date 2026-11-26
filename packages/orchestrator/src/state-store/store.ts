@@ -260,6 +260,23 @@ export class StateStore {
     return Number(result.lastInsertRowid);
   }
 
+  /**
+   * Bounds the journal to its newest `keepRows` rows, deleting at most
+   * `batchSize` per call -- so the first prune of a journal that grew
+   * unbounded (every reconcile appends rows, nothing ever deleted them)
+   * spreads over several runs instead of one long write lock. Returns
+   * how many rows were deleted.
+   */
+  pruneJournal(keepRows: number, batchSize = 5_000): number {
+    const row = this.db.prepare("SELECT MAX(id) AS maxId FROM journal").get() as { maxId: number | null };
+    if (row.maxId === null) return 0;
+    const cutoff = row.maxId - keepRows;
+    if (cutoff <= 0) return 0;
+    return this.db
+      .prepare("DELETE FROM journal WHERE id IN (SELECT id FROM journal WHERE id <= ? ORDER BY id LIMIT ?)")
+      .run(cutoff, batchSize).changes;
+  }
+
   listJournal(planId: string): JournalRow[] {
     return this.db.prepare("SELECT * FROM journal WHERE plan_id = ? ORDER BY id").all(planId) as JournalRow[];
   }

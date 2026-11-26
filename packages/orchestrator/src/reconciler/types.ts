@@ -24,10 +24,15 @@ export interface NamedStage {
   run: Stage;
 }
 
-export type ReconcilePhase = "reconciling" | "live" | "degraded" | "error";
+export type ReconcilePhase = "pending-init" | "reconciling" | "live" | "degraded" | "error";
 
 export interface ReconcileOutcome {
   phase: ReconcilePhase;
   lastError?: StageError;
+  startedAt: string;
   completedAt: string;
+  /** 1-based count of runs since the orchestrator started. */
+  runCount: number;
+  /** Every trigger source coalesced into this run, in arrival order (e.g. ["timer", "nudge"]). */
+  triggers: string[];
 }

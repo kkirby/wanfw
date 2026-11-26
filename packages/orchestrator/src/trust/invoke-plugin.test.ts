@@ -215,4 +215,25 @@ describe("invokeTrustedPlugin", () => {
     await expect(invokeTrustedPlugin(deps, "p", "t", {}, { wallMs: 1000, memMb: 256, cpuSeconds: 5 })).rejects.toThrow("connection closed");
     expect(inFlight.matches(invocationId, "p")).toBe(false);
   });
+
+  it("auditInvocations: 'failures' (the reconcile pipeline's mode) audits only failed invocations", async () => {
+    const { deps, holder } = await makeDeps();
+    deps.auditInvocations = "failures";
+    deps.store.insertTrustRecord({ plugin_id: "p", version: "0.1.0", sha256: "h", granted_caps_json: "[]", sig: "sig", created_at: "t" });
+    let ok = true;
+    holder.connection = {
+      call: async (_m: string, params: unknown) => ({
+        invocationId: (params as { invocationId: string }).invocationId,
+        ok,
+        ...(ok ? { result: {} } : { error: { code: "invoke_error", message: "boom" } }),
+      }),
+    } as never;
+
+    await invokeTrustedPlugin(deps, "p", "deploy.plan", {}, { wallMs: 1000, memMb: 256, cpuSeconds: 5 });
+    expect(deps.auditLog.readAll().filter((e) => e.type === "plugin.invoke")).toHaveLength(0);
+
+    ok = false;
+    await invokeTrustedPlugin(deps, "p", "deploy.plan", {}, { wallMs: 1000, memMb: 256, cpuSeconds: 5 });
+    expect(deps.auditLog.readAll().filter((e) => e.type === "plugin.invoke").map((e) => e.details.ok)).toEqual([false]);
+  });
 });
