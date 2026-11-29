@@ -5,7 +5,9 @@ import {
   listCerts,
   listGatedPlans,
   listServiceStatuses,
+  getUpdates,
   type CertListEntry,
+  type ServiceUpdateStatus,
   type ExposureStatus,
   type FrameworkStatus,
   type ServiceStatusDoc,
@@ -17,6 +19,7 @@ export interface OverviewService {
   displayName?: string;
   hostname?: string;
   status?: ServiceStatusDoc;
+  update?: Pick<ServiceUpdateStatus, "summary" | "policy">;
 }
 
 export interface Overview {
@@ -24,6 +27,8 @@ export interface Overview {
   exposure: ExposureStatus | null;
   services: OverviewService[];
   pendingApprovals: number;
+  /** Services with a newer image waiting to be installed. */
+  updatesAvailable: number;
   certs: CertListEntry[];
   /** Set when the orchestrator couldn't be reached; the rest is then empty or partial. */
   unreachable?: string;
@@ -44,22 +49,25 @@ export async function buildOverview(): Promise<Overview> {
   });
 
   try {
-    const [frameworkRes, exposure, statuses, plans, certs] = await Promise.all([
+    const [frameworkRes, exposure, statuses, plans, certs, updates] = await Promise.all([
       getFrameworkStatus(),
       getExposure().catch(() => undefined),
       listServiceStatuses(),
       listGatedPlans(),
       listCerts().catch(() => [] as CertListEntry[]),
+      getUpdates().catch(() => undefined),
     ]);
     const byId = new Map(statuses.map((s) => [s.serviceId, s]));
+    const updateById = new Map((updates?.services ?? []).map((u) => [u.serviceId, { summary: u.summary, policy: u.policy }]));
     return {
       framework: frameworkRes.status === 200 ? (frameworkRes.body as FrameworkStatus) : null,
       exposure: exposure ?? null,
-      services: base.map((s) => ({ ...s, status: byId.get(s.id) })),
+      services: base.map((s) => ({ ...s, status: byId.get(s.id), update: updateById.get(s.id) })),
       pendingApprovals: plans.filter((p) => !p.approved).length,
+      updatesAvailable: (updates?.services ?? []).filter((u) => u.summary === "update-available" || u.summary === "waiting-for-window").length,
       certs,
     };
   } catch (err) {
-    return { framework: null, exposure: null, services: base, pendingApprovals: 0, certs: [], unreachable: (err as Error).message };
+    return { framework: null, exposure: null, services: base, pendingApprovals: 0, updatesAvailable: 0, certs: [], unreachable: (err as Error).message };
   }
 }

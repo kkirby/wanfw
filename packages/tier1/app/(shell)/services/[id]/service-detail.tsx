@@ -3,7 +3,7 @@
 import { Alert, Anchor, Badge, Card, Group, List, Stack, Table, Tabs, Text, Title } from "@mantine/core";
 import { IconActivity, IconAdjustments, IconAlertTriangle, IconFileText, IconInfoCircle } from "@tabler/icons-react";
 import { useState } from "react";
-import type { GatedPlan, RunSummary, ServiceStatusDoc } from "../../../../lib/orch";
+import type { GatedPlan, RunSummary, ServiceStatusDoc, ServiceUpdateStatus } from "../../../../lib/orch";
 import type { FieldNode } from "../../../../lib/schema-form/types";
 import { useLivePoll } from "../../../../lib/use-live-poll";
 import { daysUntil, localTime, timeAgo } from "../../../../lib/format";
@@ -12,6 +12,7 @@ import { CopyCommand } from "../../../../components/copy-command";
 import { ServiceFormClient } from "../service-form-client";
 import { ContainerLogs } from "../container-logs";
 import { DeleteServiceButton } from "./delete-button";
+import { UpdatesCard } from "./updates-card";
 
 export interface ServiceDetailProps {
   id: string;
@@ -19,6 +20,8 @@ export interface ServiceDetailProps {
   hostname?: string;
   initialStatus: ServiceStatusDoc | null;
   initialPlan: GatedPlan | null;
+  initialUpdate?: ServiceUpdateStatus | null;
+  initialTimeZone?: string | null;
   runs: RunSummary[];
   fields: FieldNode[];
   spec: Record<string, unknown>;
@@ -26,10 +29,10 @@ export interface ServiceDetailProps {
 
 export function ServiceDetail(props: ServiceDetailProps) {
   const [tab, setTab] = useState<string | null>("status");
-  const { data, problem } = useLivePoll<{ status: ServiceStatusDoc | null; plan: GatedPlan | null }>(`/api/services/${props.id}`, {
-    status: props.initialStatus,
-    plan: props.initialPlan,
-  });
+  const { data, problem } = useLivePoll<{ status: ServiceStatusDoc | null; plan: GatedPlan | null; update?: ServiceUpdateStatus | null; timeZone?: string | null }>(
+    `/api/services/${props.id}`,
+    { status: props.initialStatus, plan: props.initialPlan, update: props.initialUpdate ?? null, timeZone: props.initialTimeZone ?? null },
+  );
   const status = data.status;
   const phase = status?.phase ?? "pending";
 
@@ -71,7 +74,10 @@ export function ServiceDetail(props: ServiceDetailProps) {
         </Tabs.List>
 
         <Tabs.Panel value="status" pt="md">
-          <StatusPanel status={status} />
+          <Stack>
+            <StatusPanel status={status} imageRef={data.update?.ref} />
+            {data.update && <UpdatesCard serviceId={props.id} update={data.update} timeZone={data.timeZone ?? null} />}
+          </Stack>
         </Tabs.Panel>
         <Tabs.Panel value="activity" pt="md">
           <ActivityPanel id={props.id} runs={props.runs} />
@@ -128,7 +134,7 @@ function ApprovalCard({ plan }: { plan: GatedPlan }) {
   );
 }
 
-function StatusPanel({ status }: { status: ServiceStatusDoc | null }) {
+function StatusPanel({ status, imageRef }: { status: ServiceStatusDoc | null; imageRef?: string }) {
   if (!status) {
     return (
       <Text size="sm" c="dimmed">
@@ -145,7 +151,7 @@ function StatusPanel({ status }: { status: ServiceStatusDoc | null }) {
         <Table>
           <Table.Tbody>
             <Row label="Container">{c ? `${c.name} · ${c.state}${c.health ? ` · ${c.health}` : ""}` : "not created yet"}</Row>
-            {c && <Row label="Image">{c.image}</Row>}
+            {c && <Row label="Image">{imageRef ?? c.image}</Row>}
             {c?.startedAt && <Row label="Started">{`${localTime(c.startedAt)} (${timeAgo(c.startedAt)})`}</Row>}
             {c && c.restartCount > 0 && <Row label="Restarts">{String(c.restartCount)}</Row>}
             {c?.exitCode !== undefined && c.state !== "running" && <Row label="Exit code">{String(c.exitCode)}</Row>}

@@ -31,3 +31,11 @@ export function localTime(iso: string | undefined | null): string {
   // (dateStyle/timeStyle can't be combined with timeZoneName -- Intl throws.)
   return new Date(iso).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
 }
+
+/** `sha256:3f4e9a...` or `repo@sha256:3f4e...` -> `3f4e9a1b2c3d` (Docker's short form). */
+export function shortId(idOrDigest: string | null | undefined): string {
+  if (!idOrDigest) return "";
+  const at = idOrDigest.indexOf("@");
+  const hash = at === -1 ? idOrDigest : idOrDigest.slice(at + 1);
+  return (hash.startsWith("sha256:") ? hash.slice(7) : hash).slice(0, 12);
+}

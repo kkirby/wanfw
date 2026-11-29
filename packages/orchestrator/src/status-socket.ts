@@ -68,6 +68,9 @@ export const STATUS_SOCKET_ROUTE_ALLOWLIST: ReadonlyArray<{ method: string; path
   { method: "POST", path: "/updates/:id/apply" },
 ];
 
+/** How long POST /updates/:id/apply waits for the outcome before answering 202 (download continues). */
+const APPLY_ANSWER_WITHIN_MS = 3_000;
+
 export interface NudgeState {
   nudgedAt: string | null;
   count: number;
@@ -127,11 +130,21 @@ export function buildStatusSocketRouter(
     if (!extra?.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
     const id = params.id!;
     if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) return { status: 400, body: { error: "usage", message: "not a service id" } };
-    try {
-      return { status: 200, body: await extra.updates.apply(id, "tier1") };
-    } catch (err) {
-      return updateErrorResponse(err);
+    // A download can take minutes; the web UI shouldn't hang on it. Answer
+    // with the outcome if it's quick (up to date, refused, already
+    // downloaded), else 202 and let it finish in the background -- the
+    // updates status shows "downloading", then "updating" or the failure.
+    const outcome = extra.updates.apply(id, "tier1");
+    const quick = await Promise.race([
+      outcome.then((value) => ({ value }), (error: unknown) => ({ error })),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), APPLY_ANSWER_WITHIN_MS).unref()),
+    ]);
+    if (quick === null) {
+      outcome.catch(() => undefined); // recorded in the service's update status
+      return { status: 202, body: { serviceId: id, result: "started", detail: "downloading the new image; the service page shows progress" } };
     }
+    if ("error" in quick) return updateErrorResponse(quick.error);
+    return { status: 200, body: quick.value };
   });
 
   router.register("GET", "/status", async () => ({

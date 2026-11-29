@@ -572,3 +572,71 @@ describe("GET /status/runs", () => {
     }
   });
 });
+
+describe("status socket: image updates (the web UI's Update / Check buttons)", () => {
+  const dirs: string[] = [];
+  const servers: Server[] = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((s) => new Promise<void>((r) => s.close(() => r()))));
+    await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+  });
+
+  async function bootWith(updates: Parameters<typeof buildStatusSocketRouter>[2] extends infer E ? (E extends { updates?: infer U } ? U : never) : never) {
+    const dir = await mkdtemp(join(tmpdir(), "wanfw-status-updates-"));
+    dirs.push(dir);
+    const store = new StateStore(join(dir, "state.sqlite3"));
+    const router = buildStatusSocketRouter(
+      { current: { phase: "live", ts: "x", version: "t" } } as HeartbeatState,
+      { nudgedAt: null, count: 0 },
+      { store, stagingDir: dir, updates },
+    );
+    const socketPath = join(dir, "orch-status.sock");
+    servers.push(listenOnUnixSocket(router, socketPath));
+    await new Promise((r) => setTimeout(r, 30));
+    return socketPath;
+  }
+
+  const snapshot = { generatedAt: "t", timeZone: "UTC", services: [] };
+
+  it("reads the update status, and answers a quick install with its outcome", async () => {
+    const calls: string[] = [];
+    const socketPath = await bootWith({
+      snapshot: () => snapshot,
+      check: async (id?: string) => (calls.push(`check ${id}`), []),
+      apply: async (id: string, source: string) => (calls.push(`apply ${id} ${source}`), { serviceId: id, result: "up-to-date" as const, detail: "up to date" }),
+    });
+    expect((await requestOverSocket(socketPath, "GET", "/status/updates")).body).toEqual(snapshot);
+    expect((await requestOverSocket(socketPath, "POST", "/updates/web/check")).status).toBe(200);
+    const res = await requestOverSocket(socketPath, "POST", "/updates/web/apply");
+    expect(res).toMatchObject({ status: 200, body: { result: "up-to-date" } });
+    expect(calls).toEqual(["check web", "apply web tier1"]); // always as tier1: only an already-found update
+    expect((await requestOverSocket(socketPath, "POST", "/updates/Not_An_Id/apply")).status).toBe(400);
+  });
+
+  it("maps refusals to HTTP codes", async () => {
+    const { UpdateError } = await import("./updates/job.js");
+    const socketPath = await bootWith({
+      snapshot: () => snapshot,
+      check: async () => {
+        throw new UpdateError("no deployed service named nope", "not-found");
+      },
+      apply: async () => {
+        throw new UpdateError("web is still being watched after its last update", "conflict");
+      },
+    });
+    expect((await requestOverSocket(socketPath, "POST", "/updates/nope/check")).status).toBe(404);
+    expect(await requestOverSocket(socketPath, "POST", "/updates/web/apply")).toMatchObject({ status: 409, body: { message: expect.stringContaining("watched") } });
+  });
+
+  it("a slow install (a big download) answers 202 and carries on in the background", async () => {
+    let finish: () => void = () => {};
+    const socketPath = await bootWith({
+      snapshot: () => snapshot,
+      check: async () => [],
+      apply: () => new Promise((resolve) => (finish = () => resolve({ serviceId: "web", result: "applied" as const, detail: "x" }))),
+    });
+    const res = await requestOverSocket(socketPath, "POST", "/updates/web/apply");
+    expect(res).toMatchObject({ status: 202, body: { result: "started" } });
+    finish();
+  }, 10_000);
+});

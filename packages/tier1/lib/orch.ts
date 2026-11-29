@@ -11,7 +11,7 @@ export interface OrchRequestResult {
   body: unknown;
 }
 
-export function orchRequest(method: string, path: string, body?: unknown): Promise<OrchRequestResult> {
+export function orchRequest(method: string, path: string, body?: unknown, timeoutMs = 5_000): Promise<OrchRequestResult> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const req = request(
@@ -19,7 +19,7 @@ export function orchRequest(method: string, path: string, body?: unknown): Promi
         socketPath: STATUS_SOCKET_PATH,
         path,
         method,
-        timeout: 5_000,
+        timeout: timeoutMs,
         headers: payload
           ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
           : {},
@@ -355,6 +355,56 @@ export async function getContainerStats(name: string): Promise<OrchRequestResult
 /** Nudge-class trigger (docs/internal/t6-decisions.md decision 1): clears the cert's renewal backoff and fires a reconcile. The one deliberate non-GET besides /nudge this module ever sends. */
 export async function forceRetryCert(name: string): Promise<OrchRequestResult> {
   return orchRequest("POST", `/certs/${encodeURIComponent(name)}/force-retry`);
+}
+
+// -- image updates ------------------------------------------------------------
+
+export type UpdateSummary =
+  | "off"
+  | "not-checked"
+  | "up-to-date"
+  | "update-available"
+  | "waiting-for-window"
+  | "downloading"
+  | "updating"
+  | "check-failed";
+
+export interface ServiceUpdateStatus {
+  serviceId: string;
+  ref: string;
+  policy: { mode: "off" | "notify" | "auto"; check: string; window?: string };
+  summary: UpdateSummary;
+  running?: { imageId: string; digest: string | null; since: string; source: string };
+  previous?: { imageId: string; digest: string | null };
+  localOnly: boolean;
+  lastCheckedAt?: string;
+  nextCheckAt?: string;
+  checkError?: string;
+  available?: { digest?: string; imageId?: string; local?: boolean; since: string; waitingForWindow?: boolean };
+  watch?: { imageId: string; fromImageId: string; startedAt: string; until: string };
+  downloading?: { since: string };
+  lastResult?: { kind: "updated" | "rolled-back" | "failed"; at: string; detail: string; from?: string; to?: string };
+}
+
+export interface UpdatesSnapshot {
+  generatedAt: string;
+  timeZone: string;
+  services: ServiceUpdateStatus[];
+}
+
+export async function getUpdates(): Promise<UpdatesSnapshot | undefined> {
+  const res = await orchRequest("GET", "/status/updates");
+  return res.status === 200 ? (res.body as UpdatesSnapshot) : undefined;
+}
+
+/** Nudge-class: ask the registry about one service's image now. */
+export async function checkServiceUpdate(id: string): Promise<OrchRequestResult> {
+  return orchRequest("POST", `/updates/${encodeURIComponent(id)}/check`, undefined, 60_000);
+}
+
+/** Nudge-class: install the update the checker already found (answers within seconds; a long download continues in the background). */
+export async function applyServiceUpdate(id: string): Promise<OrchRequestResult> {
+  return orchRequest("POST", `/updates/${encodeURIComponent(id)}/apply`, undefined, 30_000);
 }
 
 export type DoctorStatus = "pass" | "fail" | "warn" | "info" | "skip";

@@ -37,6 +37,8 @@ export interface UpdateState {
   available?: UpdateCandidate;
   /** A version that was rolled back from: never offered again until something newer appears. */
   skipped?: { imageId?: string; digest?: string };
+  /** Set while the new image is being downloaded (an install in progress). */
+  downloading?: { since: string };
   /** Set while a just-installed version is on probation. */
   watch?: { imageId: string; fromImageId: string; startedAt: string; until: string };
   lastResult?: UpdateResult;
@@ -44,7 +46,15 @@ export interface UpdateState {
   removeImages?: Array<{ imageId: string; after: string }>;
 }
 
-export type UpdateSummary = "off" | "not-checked" | "up-to-date" | "update-available" | "waiting-for-window" | "updating" | "check-failed";
+export type UpdateSummary =
+  | "off"
+  | "not-checked"
+  | "up-to-date"
+  | "update-available"
+  | "waiting-for-window"
+  | "downloading"
+  | "updating"
+  | "check-failed";
 
 /** One service's update status, as the CLI, the web UI and `updates.json` see it. */
 export interface ServiceUpdateStatus {
@@ -62,6 +72,7 @@ export interface ServiceUpdateStatus {
   available?: UpdateCandidate & { waitingForWindow?: boolean };
   skipped?: { imageId?: string; digest?: string };
   watch?: UpdateState["watch"];
+  downloading?: UpdateState["downloading"];
   lastResult?: UpdateResult;
 }
 
@@ -261,6 +272,7 @@ export class UpdateJob {
         ...(state.available ? { available: { ...state.available, ...(waitingForWindow ? { waitingForWindow } : {}) } } : {}),
         ...(state.skipped ? { skipped: state.skipped } : {}),
         ...(state.watch ? { watch: state.watch } : {}),
+        ...(state.downloading ? { downloading: state.downloading } : {}),
         ...(state.lastResult ? { lastResult: state.lastResult } : {}),
       });
     }
@@ -308,7 +320,8 @@ export class UpdateJob {
         try {
           await this.install(ready.target, pin, "auto");
         } catch (err) {
-          this.recordFailure(ready.target.serviceId, `couldn't install the update: ${(err as Error).message}`);
+          // Download failures are already recorded; anything else is recorded here.
+          if (!(err instanceof UpdateError)) this.recordFailure(ready.target.serviceId, `couldn't install the update: ${(err as Error).message}`);
         }
       }
     }
@@ -396,13 +409,21 @@ export class UpdateJob {
 
     let image: ImageInfo | undefined = candidate.imageId ? await this.deps.docker.inspectImage(candidate.imageId) : undefined;
     if (!image) {
+      this.setState(target.serviceId, { ...state, downloading: { since: this.now().toISOString() } });
       try {
         await this.deps.docker.pullImage(target.ref);
+        image = await this.deps.docker.inspectImage(target.ref);
+        if (!image) throw new Error("Docker doesn't have it after the pull");
       } catch (err) {
-        throw new UpdateError(`couldn't download ${target.ref}: ${readableDockerError((err as Error).message)}`, "failed");
+        const message = `couldn't download ${target.ref}: ${readableDockerError((err as Error).message)}`;
+        this.recordFailure(target.serviceId, message);
+        throw new UpdateError(message, "failed");
+      } finally {
+        const latest = this.state(target.serviceId);
+        delete latest.downloading;
+        this.setState(target.serviceId, latest);
       }
-      image = await this.deps.docker.inspectImage(target.ref);
-      if (!image) throw new UpdateError(`pulled ${target.ref}, but Docker doesn't have it afterwards`, "failed");
+      Object.assign(state, this.state(target.serviceId));
     }
     if (image.id === pin.image_id) {
       delete state.available;
@@ -657,6 +678,7 @@ export class UpdateJob {
 }
 
 function summarize(policy: UpdatePolicy, state: UpdateState, waitingForWindow: boolean): UpdateSummary {
+  if (state.downloading) return "downloading";
   if (state.watch) return "updating";
   if (policy.mode === "off") return "off";
   if (state.available) return waitingForWindow ? "waiting-for-window" : "update-available";

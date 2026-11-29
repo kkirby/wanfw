@@ -1,7 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import { getComposedSchema } from "../../../lib/orch";
+import { applyServiceUpdate, checkServiceUpdate, getComposedSchema } from "../../../lib/orch";
 import { deleteServiceDoc, readServiceDoc, writeServiceDoc, SERVICE_ID_RE } from "../../../lib/desired-write";
 
 /** Ids that collide with routes (`/services/new`). */
@@ -64,4 +64,39 @@ export async function deleteServiceAction(id: string, removeVolumes: boolean): P
   if (!SERVICE_ID_RE.test(id)) throw new Error(`invalid service id '${id}'`);
   await deleteServiceDoc(id, { removeVolumes });
   redirect("/services");
+}
+
+export interface UpdateActionResult {
+  ok: boolean;
+  message: string;
+}
+
+/** "Check now" on a service's Status tab. */
+export async function checkServiceUpdateAction(id: string): Promise<UpdateActionResult> {
+  if (!SERVICE_ID_RE.test(id)) return { ok: false, message: "invalid service id" };
+  try {
+    const res = await checkServiceUpdate(id);
+    if (res.status !== 200) return { ok: false, message: (res.body as { message?: string } | undefined)?.message ?? `check failed (HTTP ${res.status})` };
+    const service = (res.body as { service?: { summary?: string; checkError?: string } }).service;
+    if (service?.summary === "check-failed") return { ok: false, message: service.checkError ?? "the check failed" };
+    if (service?.summary === "update-available" || service?.summary === "waiting-for-window") return { ok: true, message: "A newer version is available." };
+    return { ok: true, message: "Up to date." };
+  } catch (err) {
+    return { ok: false, message: `couldn't reach the orchestrator: ${(err as Error).message}` };
+  }
+}
+
+/** "Update now": installs only the update the checker already found. */
+export async function applyServiceUpdateAction(id: string): Promise<UpdateActionResult> {
+  if (!SERVICE_ID_RE.test(id)) return { ok: false, message: "invalid service id" };
+  try {
+    const res = await applyServiceUpdate(id);
+    const body = res.body as { result?: string; detail?: string; message?: string } | undefined;
+    if (res.status === 202) return { ok: true, message: "Downloading the new version; this page shows when it's installed." };
+    if (res.status !== 200) return { ok: false, message: body?.message ?? `update failed (HTTP ${res.status})` };
+    if (body?.result === "up-to-date") return { ok: true, message: "Already up to date." };
+    return { ok: true, message: "Installing: the container is being recreated and watched for 10 minutes." };
+  } catch (err) {
+    return { ok: false, message: `couldn't reach the orchestrator: ${(err as Error).message}` };
+  }
 }

@@ -2,7 +2,17 @@
 
 import Link from "next/link";
 import { Alert, Anchor, Badge, Card, Group, SimpleGrid, Stack, Table, Text, ThemeIcon, Title } from "@mantine/core";
-import { IconAlertTriangle, IconCertificate, IconCircleCheck, IconCircleX, IconClock, IconPlugConnected, IconRouter, IconShieldLock } from "@tabler/icons-react";
+import {
+  IconAlertTriangle,
+  IconCertificate,
+  IconCircleCheck,
+  IconCircleX,
+  IconClock,
+  IconDownload,
+  IconPlugConnected,
+  IconRouter,
+  IconShieldLock,
+} from "@tabler/icons-react";
 import type { Overview, OverviewService } from "../../lib/overview";
 import { useLivePoll } from "../../lib/use-live-poll";
 import { daysUntil, localTime, timeAgo } from "../../lib/format";
@@ -29,6 +39,11 @@ export function OverviewLive({ initial }: { initial: Overview }) {
       {data.pendingApprovals > 0 && (
         <Alert color="yellow" icon={<IconShieldLock />} title={`${data.pendingApprovals} service(s) waiting for approval`}>
           They won&apos;t start until approved on the host. <Anchor component={Link} href="/approvals">See what they ask for</Anchor>.
+        </Alert>
+      )}
+      {data.updatesAvailable > 0 && (
+        <Alert color="blue" icon={<IconDownload />} title={`${data.updatesAvailable} service${data.updatesAvailable === 1 ? " has an update" : "s have updates"} waiting`}>
+          Open {data.updatesAvailable === 1 ? "it" : "one"} below to install, or run <code>wanfwctl updates</code> on the host. Services set to automatic install theirs on their own.
         </Alert>
       )}
       <SimpleGrid cols={{ base: 1, md: 2 }}>
@@ -236,6 +251,16 @@ function ServicesGrid({ services }: { services: OverviewService[] }) {
                   {s.status?.cert && (
                     <Badge variant="outline" size="sm" color={s.status.cert.source === "internal" ? "orange" : "teal"}>
                       {s.status.cert.source === "internal" ? "no trusted cert" : "trusted cert"}
+                    </Badge>
+                  )}
+                  {(s.update?.summary === "update-available" || s.update?.summary === "waiting-for-window") && (
+                    <Badge variant="light" size="sm" color="blue">
+                      update available
+                    </Badge>
+                  )}
+                  {(s.update?.summary === "downloading" || s.update?.summary === "updating") && (
+                    <Badge variant="light" size="sm" color="violet">
+                      updating
                     </Badge>
                   )}
                 </Group>

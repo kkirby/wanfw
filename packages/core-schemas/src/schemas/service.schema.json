@@ -72,7 +72,7 @@
     "updates": {
       "type": "object",
       "title": "Image updates",
-      "description": "Keeping this service's image up to date. Anything left empty uses wanfw's defaults (notify; checked daily).",
+      "description": "Keeping this service's image up to date. Anything left empty uses the framework-wide defaults: out of the box notify, checked daily (`wanfwctl config set updates.mode ...` changes them).",
       "properties": {
         "mode": {
           "type": "string",

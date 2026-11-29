@@ -1,6 +1,6 @@
 import { Alert, Stack, Title } from "@mantine/core";
 import { notFound } from "next/navigation";
-import { getComposedSchema, getServiceStatus, listGatedPlans, listRuns } from "../../../../lib/orch";
+import { getComposedSchema, getServiceStatus, getUpdates, listGatedPlans, listRuns } from "../../../../lib/orch";
 import { readServiceDoc, SERVICE_ID_RE } from "../../../../lib/desired-write";
 import { buildFieldTree } from "../../../../lib/schema-form/build-field-tree";
 import type { JsonSchemaLike } from "../../../../lib/schema-form/types";
@@ -18,11 +18,12 @@ export default async function ServicePage({ params }: { params: Promise<{ id: st
   const doc = await readServiceDoc(id);
   if (!doc) notFound();
 
-  const [composed, status, plans, runs] = await Promise.all([
+  const [composed, status, plans, runs, updates] = await Promise.all([
     getComposedSchema().catch(() => undefined),
     getServiceStatus(id).catch(() => undefined),
     listGatedPlans().catch(() => []),
     listRuns(20).catch(() => []),
+    getUpdates().catch(() => undefined),
   ]);
   if (!composed) {
     return (
@@ -47,6 +48,8 @@ export default async function ServicePage({ params }: { params: Promise<{ id: st
       hostname={expose?.hostname}
       initialStatus={status ?? null}
       initialPlan={plans.find((p) => p.serviceId === id) ?? null}
+      initialUpdate={updates?.services.find((s) => s.serviceId === id) ?? null}
+      initialTimeZone={updates?.timeZone ?? null}
       runs={runs}
       fields={fields}
       spec={doc.spec}
