@@ -3,6 +3,7 @@ import type { DesiredState } from "../desired-state/index.js";
 import { validateContainerSpec, loadGrantsForPlugin, type ContainerSpec } from "../validate/index.js";
 import { recordServiceError, serviceFailed, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
+import { effectiveUpdatePolicy } from "../updates/policy.js";
 
 export interface ValidateStageDeps {
   store: StateStore;
@@ -44,7 +45,11 @@ export function buildValidateStage(deps: ValidateStageDeps): NamedStage {
           continue;
         }
         const grants = loadGrantsForPlugin(deps.store, pluginId);
-        const result = validateContainerSpec(serviceId, servicePlan as ContainerSpec, grants);
+        const policy = effectiveUpdatePolicy(
+          desiredState.services.get(serviceId)?.spec.updates,
+          (desiredState.framework?.spec as { updates?: unknown } | undefined)?.updates,
+        );
+        const result = validateContainerSpec(serviceId, servicePlan as ContainerSpec, grants, { autoUpdate: policy.mode === "auto" });
 
         if (!result.ok) {
           const [first, ...rest] = result.violations;

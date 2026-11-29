@@ -246,4 +246,59 @@ describe("GATE stage", () => {
     expect(gated?.approved).toBe(false); // never auto-approved, never blocked either -- just gated
     expect(gated?.banners.some((b) => b.includes("control plane"))).toBe(true);
   });
+
+  describe("auto-updates are part of what a host-access service's approval covers", () => {
+    function setup(updates?: Record<string, string>) {
+      const services = new Map<string, LoadedDocument>([
+        [
+          "jellyfin",
+          {
+            kind: "Service",
+            id: "jellyfin",
+            spec: { deploy: { plugin: "deploy-docker" }, ...(updates ? { updates } : {}) },
+            schemaVersion: 1,
+            sourcePath: "services/jellyfin.json",
+          },
+        ],
+      ]);
+      const desiredState: DesiredState = { framework: frameworkDoc(), services, pluginConfigs: new Map(), errors: [] };
+      const planGraph: PlanGraph = {
+        servicePlans: { jellyfin: { image: "linuxserver/jellyfin:latest", devices: ["/dev/dri"] } },
+        routes: [],
+        certRequirements: { mode: "per-service", modeChosen: false, certs: [], unissuable: [] },
+        routeCerts: [],
+      };
+      return { desiredState, planGraph, validation: { jellyfin: { tier: "powerful" } } };
+    }
+
+    it("switching to auto un-approves the service until approved again, with a banner saying so", async () => {
+      const store = await makeStore();
+      const holder: GateSnapshotHolder = { services: new Map() };
+      const stage = buildGateStage({ store }, holder);
+
+      await stage.run(setup({ mode: "notify" }) as unknown as ReconcileRunContext);
+      const notify = holder.services.get("jellyfin")!;
+      expect(notify.banners).toEqual([]);
+      store.insertApproval({ projection_hash: notify.projectionHash, service_id: "jellyfin", human_rendering: notify.humanRendering, sig: "test", approved_at: new Date().toISOString() });
+      await stage.run(setup({ mode: "notify" }) as unknown as ReconcileRunContext);
+      expect(holder.services.get("jellyfin")!.approved).toBe(true);
+
+      await stage.run(setup({ mode: "auto" }) as unknown as ReconcileRunContext);
+      const auto = holder.services.get("jellyfin")!;
+      expect(auto.approved).toBe(false);
+      expect(auto.projectionHash).not.toBe(notify.projectionHash);
+      expect(auto.humanRendering).toContain("updates install automatically");
+      expect(auto.banners.join("\n")).toContain("new versions of linuxserver/jellyfin:latest will run with this access");
+    });
+
+    it("the default (notify) hashes exactly like a service with no update settings, so existing approvals stay valid", async () => {
+      const store = await makeStore();
+      const holder: GateSnapshotHolder = { services: new Map() };
+      const stage = buildGateStage({ store }, holder);
+      await stage.run(setup() as unknown as ReconcileRunContext);
+      const none = holder.services.get("jellyfin")!.projectionHash;
+      await stage.run(setup({ mode: "notify" }) as unknown as ReconcileRunContext);
+      expect(holder.services.get("jellyfin")!.projectionHash).toBe(none);
+    });
+  });
 });

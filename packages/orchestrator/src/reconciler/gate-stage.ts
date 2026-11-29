@@ -4,6 +4,7 @@ import type { DesiredState } from "../desired-state/index.js";
 import type { ContainerSpec } from "../validate/index.js";
 import { serviceFailed, type NamedStage, type ReconcileRunContext, type StageResult } from "./types.js";
 import type { PlanGraph } from "./plan-stage.js";
+import { effectiveUpdatePolicy } from "../updates/policy.js";
 
 export interface GatedService {
   serviceId: string;
@@ -26,7 +27,7 @@ export interface GateStageDeps {
   store: StateStore;
 }
 
-function projectionInputFor(serviceId: string, spec: ContainerSpec): PowerfulProjectionInput {
+function projectionInputFor(serviceId: string, spec: ContainerSpec, autoUpdate: boolean): PowerfulProjectionInput {
   return {
     serviceId,
     image: spec.image,
@@ -38,12 +39,17 @@ function projectionInputFor(serviceId: string, spec: ContainerSpec): PowerfulPro
     privileged: spec.privileged ?? false,
     capAdd: spec.capAdd ?? [],
     publishedPorts: spec.ports ?? [],
+    ...(autoUpdate ? { autoUpdate: true } : {}),
   };
 }
 
 const CATASTROPHIC_BANNER = "**This grant is equivalent to root on the host**";
 const SELF_EXPOSURE_BANNER =
   "**You are exposing the control plane of this system to the WAN, behind password auth only** (ADR-7: tier1 is hardened to LAN-threat standard, not exposed-app standard)";
+
+function autoUpdateBanner(image: string): string {
+  return `**Updates install automatically**: new versions of ${image} will run with this access as soon as they're published, without asking you again (a version that fails is rolled back)`;
+}
 
 const DISK_BLOCK_DEVICE = /^\/dev\/(sd[a-z]+|nvme\d+n\d+|vd[a-z]+|xvd[a-z]+|hd[a-z]+)(\d+)?$/;
 
@@ -71,8 +77,8 @@ function catastrophicBanners(spec: ContainerSpec): string[] {
   return reasons.length > 0 ? [`${CATASTROPHIC_BANNER}: ${reasons.join("; ")}`] : [];
 }
 
-function humanRender(spec: ContainerSpec): string {
-  const parts: string[] = [`image: ${spec.image}`];
+function humanRender(spec: ContainerSpec, autoUpdate: boolean): string {
+  const parts: string[] = [`image: ${spec.image}${autoUpdate ? " (updates install automatically)" : ""}`];
   for (const mount of spec.mounts ?? []) {
     if (mount.type === "bind") {
       parts.push(`bind mount ${mount.source} ${mount.readOnly ? "read-only" : "read-write"} at ${mount.target}`);
@@ -124,18 +130,22 @@ export function buildGateStage(deps: GateStageDeps, holder: GateSnapshotHolder):
         const requiresApproval = tier === "powerful" || strictApprovals === "all";
         if (!requiresApproval) continue;
 
+        const autoUpdate =
+          effectiveUpdatePolicy(desiredState.services.get(serviceId)?.spec.updates, (desiredState.framework.spec as { updates?: unknown }).updates).mode ===
+          "auto";
         const projectionHash =
-          classification.projectionHash ?? computePowerfulProjectionHash(projectionInputFor(serviceId, servicePlan as ContainerSpec));
+          classification.projectionHash ?? computePowerfulProjectionHash(projectionInputFor(serviceId, servicePlan as ContainerSpec, autoUpdate));
         const approved = deps.store.isApproved(projectionHash);
 
         const banners = catastrophicBanners(servicePlan as ContainerSpec);
         if (selfExposure) banners.push(SELF_EXPOSURE_BANNER);
+        if (autoUpdate && tier === "powerful") banners.push(autoUpdateBanner((servicePlan as ContainerSpec).image));
 
         services.set(serviceId, {
           serviceId,
           tier,
           projectionHash,
-          humanRendering: humanRender(servicePlan as ContainerSpec),
+          humanRendering: humanRender(servicePlan as ContainerSpec, autoUpdate),
           approved,
           banners,
         });

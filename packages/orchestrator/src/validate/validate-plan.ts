@@ -48,7 +48,13 @@ function hasGrant(grants: Grant[], cap: string, matches: (scope: Record<string, 
  * a plan touching `/dev/sda`. The plugin is honest code executing on
  * malicious config; the grant scope is what stops it, not plugin trust.
  */
-export function validateContainerSpec(serviceId: string, spec: ContainerSpec, grants: Grant[]): ValidationResult {
+export function validateContainerSpec(
+  serviceId: string,
+  spec: ContainerSpec,
+  grants: Grant[],
+  /** `autoUpdate`: the service installs image updates automatically (part of what a powerful service's approval covers). */
+  options: { autoUpdate?: boolean } = {},
+): ValidationResult {
   const violations: FieldViolation[] = [];
   const warnings: Warning[] = [];
   let powerful = false;
@@ -165,6 +171,7 @@ export function validateContainerSpec(serviceId: string, spec: ContainerSpec, gr
       privileged: spec.privileged ?? false,
       capAdd: spec.capAdd ?? [],
       publishedPorts: spec.ports ?? [],
+      ...(options.autoUpdate ? { autoUpdate: true } : {}),
     };
     result.projectionHash = computePowerfulProjectionHash(projectionInput);
   }

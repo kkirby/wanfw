@@ -57,6 +57,14 @@ describe("powerful projection stability (§12.2)", () => {
     );
   });
 
+  it("auto-updates: off leaves the hash exactly as it always was; on changes it (switching needs a new approval)", () => {
+    const fixed = "b48107f0866717b4dc8992ddfc45182b02fd037231488dbc62d047923678061f";
+    expect(computePowerfulProjectionHash({ ...jellyfinInput, autoUpdate: false })).toBe(fixed);
+    expect(computePowerfulProjectionHash({ ...jellyfinInput, autoUpdate: undefined })).toBe(fixed);
+    expect(computePowerfulProjectionHash({ ...jellyfinInput, autoUpdate: true })).not.toBe(fixed);
+    expect(projectionToCanonicalJSON({ ...jellyfinInput, autoUpdate: true })).toContain('"autoUpdate":true');
+  });
+
   it("is stable under env-var-shaped edits (env is not part of the projection type)", () => {
     // The projection input type has no env field at all: an env edit cannot
     // change the hash because there is no path for it to enter the input.

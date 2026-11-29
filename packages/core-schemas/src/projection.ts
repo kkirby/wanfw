@@ -21,6 +21,13 @@ export interface PowerfulProjectionInput {
   privileged: boolean;
   capAdd: string[];
   publishedPorts: number[];
+  /**
+   * The service installs image updates automatically: approving it means
+   * approving whatever the image's publisher ships under that tag, with
+   * this access. Only folded into the projection when true, so the hash of
+   * every service without auto-updates is exactly what it always was.
+   */
+  autoUpdate?: boolean;
 }
 
 export interface PowerfulProjection {
@@ -32,6 +39,7 @@ export interface PowerfulProjection {
   privileged: boolean;
   capAdd: string[];
   publishedPorts: number[];
+  autoUpdate?: true;
 }
 
 function sortMounts(mounts: BindMount[]): BindMount[] {
@@ -61,6 +69,7 @@ export function buildPowerfulProjection(input: PowerfulProjectionInput): Powerfu
     privileged: input.privileged,
     capAdd: sortStrings(input.capAdd),
     publishedPorts: sortNumbers(input.publishedPorts),
+    ...(input.autoUpdate ? { autoUpdate: true as const } : {}),
   };
 }
 
