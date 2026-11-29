@@ -144,6 +144,30 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    id: 6,
+    // Image updates. `image_pins`: the exact image each service runs (by
+    // id), so a service only changes version when the updater says so --
+    // not whenever its tag happens to point somewhere new locally.
+    // `image_updates`: the updater's per-service bookkeeping (last check,
+    // what's available, a running watch), as one JSON document per service.
+    sql: `
+      CREATE TABLE IF NOT EXISTS image_pins (
+        service_id TEXT PRIMARY KEY,
+        ref TEXT NOT NULL,
+        image_id TEXT NOT NULL,
+        digest TEXT,
+        pinned_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        previous_image_id TEXT,
+        previous_digest TEXT
+      );
+      CREATE TABLE IF NOT EXISTS image_updates (
+        service_id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

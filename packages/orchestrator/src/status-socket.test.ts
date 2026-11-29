@@ -62,7 +62,7 @@ describe("status socket route allowlist (invariant #4 enforcement -- keep this g
     expect(actual.length).toBe(expected.length);
   });
 
-  it("contains no mutating verbs beyond the explicitly allowed POST /validate, POST /nudge, and POST /certs/:name/force-retry", () => {
+  it("contains no mutating verbs beyond the explicitly allowed POST /validate, POST /nudge, POST /certs/:name/force-retry and the image-update pair", () => {
     const mutatingLike = STATUS_SOCKET_ROUTE_ALLOWLIST.filter(
       (r) => r.method === "PUT" || r.method === "DELETE" || r.method === "PATCH",
     );
@@ -70,8 +70,11 @@ describe("status socket route allowlist (invariant #4 enforcement -- keep this g
     // Deliberately stronger than the PUT/DELETE/PATCH filter above: the POST
     // set itself is pinned, so a new POST route cannot slip in silently --
     // adding one requires amending this list on purpose (docs/internal/t6-decisions.md).
+    // The image-update pair was added on purpose: "check now", and "install
+    // the update the checker already found for the configured image" -- the
+    // operator's 2026-11 decision to allow an Update button in the web UI.
     const posts = STATUS_SOCKET_ROUTE_ALLOWLIST.filter((r) => r.method === "POST").map((r) => r.path).sort();
-    expect(posts).toEqual(["/certs/:name/force-retry", "/nudge", "/validate"]);
+    expect(posts).toEqual(["/certs/:name/force-retry", "/nudge", "/updates/:id/apply", "/updates/:id/check", "/validate"]);
   });
 });
 

@@ -73,6 +73,41 @@
       },
       "required": ["lanInterface"],
       "additionalProperties": false
+    },
+    "updates": {
+      "type": "object",
+      "title": "Image update defaults",
+      "description": "Defaults for services that don't set their own image update settings.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "notify",
+            "auto"
+          ],
+          "title": "When a new version comes out",
+          "description": "notify (default): show updates and wait. auto: install them (inside the window) with automatic rollback. off: never check."
+        },
+        "check": {
+          "type": "string",
+          "enum": [
+            "hourly",
+            "6h",
+            "daily",
+            "weekly"
+          ],
+          "title": "How often to check",
+          "description": "How often to ask the image's registry whether its tag points at a newer version. Images built on this machine are checked for rebuilds every minute instead."
+        },
+        "window": {
+          "type": "string",
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d-([01]\\d|2[0-3]):[0-5]\\d$",
+          "title": "Install window",
+          "description": "auto only: install updates only between these times, in the host's time zone, e.g. 03:00-05:00 (may cross midnight). Empty means any time."
+        }
+      },
+      "additionalProperties": false
     }
   },
   "required": ["domain", "deploymentMode", "acmeEmail", "roles"],

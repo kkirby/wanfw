@@ -42,6 +42,23 @@ export interface JournalRow {
   ts: string;
 }
 
+/** The exact image a service runs (migration 6). */
+export interface ImagePinRow {
+  service_id: string;
+  /** The image name the service asked for when this was pinned, e.g. `linuxserver/jellyfin:latest`. */
+  ref: string;
+  /** `sha256:...` -- what the container is actually created from. */
+  image_id: string;
+  /** `repo@sha256:...` from the registry, or null for an image built locally. */
+  digest: string | null;
+  pinned_at: string;
+  /** How this pin came about: adopted (from the container already running), resolved (first deploy or image changed), update, rollback. */
+  source: "adopted" | "resolved" | "update" | "rollback";
+  /** The image it replaced, kept for rollback. */
+  previous_image_id: string | null;
+  previous_digest: string | null;
+}
+
 export interface IpamRangeRow {
   id: string;
   cidr: string;
@@ -400,6 +417,50 @@ export class StateStore {
       plugin_id: string;
       set_at: string;
     }>;
+  }
+
+  // -- image pins and update bookkeeping (migration 6) ------------------------
+  getImagePin(serviceId: string): ImagePinRow | undefined {
+    return this.db.prepare("SELECT * FROM image_pins WHERE service_id = ?").get(serviceId) as ImagePinRow | undefined;
+  }
+
+  setImagePin(row: ImagePinRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO image_pins (service_id, ref, image_id, digest, pinned_at, source, previous_image_id, previous_digest)
+         VALUES (@service_id, @ref, @image_id, @digest, @pinned_at, @source, @previous_image_id, @previous_digest)
+         ON CONFLICT(service_id) DO UPDATE SET ref = excluded.ref, image_id = excluded.image_id, digest = excluded.digest,
+           pinned_at = excluded.pinned_at, source = excluded.source, previous_image_id = excluded.previous_image_id,
+           previous_digest = excluded.previous_digest`,
+      )
+      .run(row);
+  }
+
+  listImagePins(): ImagePinRow[] {
+    return this.db.prepare("SELECT * FROM image_pins ORDER BY service_id").all() as ImagePinRow[];
+  }
+
+  deleteImagePin(serviceId: string): void {
+    this.db.prepare("DELETE FROM image_pins WHERE service_id = ?").run(serviceId);
+  }
+
+  getUpdateState<T>(serviceId: string): T | undefined {
+    const row = this.db.prepare("SELECT state_json FROM image_updates WHERE service_id = ?").get(serviceId) as { state_json: string } | undefined;
+    return row ? (JSON.parse(row.state_json) as T) : undefined;
+  }
+
+  setUpdateState(serviceId: string, state: unknown): void {
+    this.db
+      .prepare("INSERT INTO image_updates (service_id, state_json) VALUES (?, ?) ON CONFLICT(service_id) DO UPDATE SET state_json = excluded.state_json")
+      .run(serviceId, JSON.stringify(state));
+  }
+
+  listUpdateStateIds(): string[] {
+    return (this.db.prepare("SELECT service_id FROM image_updates ORDER BY service_id").all() as Array<{ service_id: string }>).map((r) => r.service_id);
+  }
+
+  deleteUpdateState(serviceId: string): void {
+    this.db.prepare("DELETE FROM image_updates WHERE service_id = ?").run(serviceId);
   }
 
   /** The live allocation an owner holds in a range, if any. */

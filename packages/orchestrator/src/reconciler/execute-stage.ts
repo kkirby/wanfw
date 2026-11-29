@@ -8,6 +8,8 @@ import type { GatedService } from "./gate-stage.js";
 import type { DockerClient } from "../execute/docker-client.js";
 import { ensureNetwork, ensureVolume, ensureContainer, ensureExposureNetwork, connect, disconnect, type StepResult } from "../execute/ensure.js";
 import { applyProxyConfig, type AppliedProxyConfig } from "../execute/proxy.js";
+import { resolveServiceImage } from "../updates/pins.js";
+import { effectiveUpdatePolicy, type UpdatePolicy } from "../updates/policy.js";
 
 /** StateStore meta key remembering the last successfully applied proxy config (hash + container id). */
 const LAST_APPLIED_PROXY_CONFIG_KEY = "proxy.lastAppliedConfig";
@@ -27,6 +29,26 @@ export interface ExecuteStageDeps {
   /** Real Docker volume names for the proxy container's certs/proxycfg mounts (T4.7) -- see `buildProxyContainerSpec`'s own comment for why these aren't the bare `wanfw_certs`/`wanfw_proxycfg` literals. */
   certsVolumeName: string;
   proxycfgVolumeName: string;
+  /** Filled every run with what the image updater should look after. */
+  imageTargets?: ImageTargetsHolder;
+}
+
+/** A deployed service, as the image updater sees it. */
+export interface ImageTarget {
+  serviceId: string;
+  /** The image name the service asks for, e.g. `linuxserver/jellyfin:latest`. */
+  ref: string;
+  containerName: string;
+  policy: UpdatePolicy;
+}
+
+export interface ImageTargetsHolder {
+  /** Services whose container EXECUTE manages (not parked, not failing before EXECUTE ever ran them). */
+  targets: Map<string, ImageTarget>;
+  /** Every service in desired state, including ones whose doc failed to load -- the updater forgets only services gone from here. */
+  serviceIds: Set<string>;
+  /** False until the first EXECUTE has run. */
+  ready: boolean;
 }
 
 function serviceNetworkName(serviceId: string): string {
@@ -72,12 +94,17 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
       };
 
       const validation = ctx.validation as Record<string, unknown> | undefined;
+      const frameworkUpdates = (desiredState.framework.spec as { updates?: unknown }).updates;
+      const previousTargets = deps.imageTargets?.targets ?? new Map<string, ImageTarget>();
+      const targets = new Map<string, ImageTarget>();
       for (const [serviceId, rawSpec] of Object.entries(planGraph.servicePlans)) {
         // Fail closed: deploy only what VALIDATE classified. A service that
         // failed any earlier stage this run has no classification and is
         // skipped (its existing container, if any, is left as it was).
         if (serviceFailed(ctx, serviceId) || (validation && !validation[serviceId])) {
           journal(`skip:${serviceId}`, {}, { step: "skip", changed: false, detail: "failed an earlier stage this run" });
+          const previous = previousTargets.get(serviceId);
+          if (previous) targets.set(serviceId, previous);
           continue;
         }
         const gate = gateSnapshot?.get(serviceId);
@@ -104,10 +131,28 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
             networks: spec.networks && spec.networks.length > 0 ? spec.networks : [serviceNetworkName(serviceId)],
           };
           const containerName = `wanfw_${serviceId}`;
-          const containerResult = await ensureContainer(deps.docker, containerName, specWithPrimaryNetwork, {
-            service: serviceId,
-            plan: planId,
+          const resolved = await resolveServiceImage({ store: deps.store, docker: deps.docker }, serviceId, spec.image, containerName);
+          if (resolved.pinned) {
+            journal(`pinImage:${serviceId}`, { serviceId, ref: spec.image }, {
+              step: `pinImage:${serviceId}`,
+              changed: true,
+              detail: `${resolved.pinned} ${spec.image} as ${resolved.pin.image_id.slice(7, 19)}`,
+            });
+          }
+          targets.set(serviceId, {
+            serviceId,
+            ref: spec.image,
+            containerName,
+            policy: effectiveUpdatePolicy(desiredState.services.get(serviceId)?.spec.updates, frameworkUpdates),
           });
+          const containerResult = await ensureContainer(
+            deps.docker,
+            containerName,
+            specWithPrimaryNetwork,
+            { service: serviceId, plan: planId },
+            undefined,
+            resolved.image,
+          );
           journal(containerResult.step, { serviceId }, containerResult);
 
           for (const networkName of specWithPrimaryNetwork.networks ?? []) {
@@ -120,6 +165,12 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
           journal(`error:${serviceId}`, { serviceId }, { error: message });
           recordServiceError(ctx, { serviceId, stage: "execute", message });
         }
+      }
+
+      if (deps.imageTargets) {
+        deps.imageTargets.targets = targets;
+        deps.imageTargets.serviceIds = new Set([...desiredState.services.keys(), ...((ctx.unloadableServiceIds as Set<string> | undefined) ?? [])]);
+        deps.imageTargets.ready = true;
       }
 
       // Core-emitted proxy (§8.4, ADR-9): ensure the exposure network and the

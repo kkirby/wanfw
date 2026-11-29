@@ -3,6 +3,7 @@ import { containingSlash24, type CreateContainerOptions, type DockerClient, type
 import { parseCidr } from "../ipam/cidr.js";
 import { computeConfigHash, computeNetworkConfigHash, computeVolumeConfigHash } from "./confighash.js";
 import { MANAGED_LABEL } from "./docker-client.js";
+import type { ResolvedImage } from "../updates/pins.js";
 
 export interface StepResult {
   step: string;
@@ -72,6 +73,12 @@ function dockerMountsFromSpec(mounts: MountSpec[]): Array<{ type: "volume" | "bi
  * Same hash -> no-op. Different (or absent, i.e. never created) -> Docker
  * cannot reconfigure an existing container's image/mounts/devices/etc. in
  * place, so we remove and recreate.
+ *
+ * `image` (service containers): the exact image to run. The hash still
+ * covers the spec's image *name*; the exact image is compared separately
+ * against the container's own image id, so a container created from the
+ * tag before pins existed isn't recreated as long as it already runs the
+ * pinned image -- and moving the pin (an update) recreates it.
  */
 export async function ensureContainer(
   docker: DockerClient,
@@ -80,10 +87,12 @@ export async function ensureContainer(
   labels: { service?: string; plan: string; core?: boolean },
   /** Core-emitted containers only (the proxy): a fixed address/MAC on one network. Part of the confighash, so changing it recreates the container. */
   pin?: EndpointPin,
+  image?: ResolvedImage,
 ): Promise<StepResult> {
   const confighash = computeConfigHash(spec, pin);
   const existing = await docker.findManagedContainerByName(name);
-  if (existing && existing.labels["wanfw.confighash"] === confighash) {
+  const imageMatches = !image || existing?.imageId === image.id;
+  if (existing && existing.labels["wanfw.confighash"] === confighash && imageMatches) {
     // Same config, but not actually running (e.g. a prior EXECUTE crashed
     // between create and start, or the host stopped it): the confighash
     // match alone doesn't mean converged, so this still counts as a step
@@ -101,7 +110,7 @@ export async function ensureContainer(
 
   const options: CreateContainerOptions = {
     name,
-    image: spec.image,
+    image: image?.createRef ?? spec.image,
     cmd: spec.cmd,
     entrypoint: spec.entrypoint,
     env: spec.env,
@@ -130,7 +139,12 @@ export async function ensureContainer(
 
   const created = await docker.createContainer(options);
   await docker.startContainer(created.id);
-  return { step: `ensureContainer:${name}`, changed: true, detail: existing ? "recreated" : "created" };
+  const detail = !existing
+    ? "created"
+    : existing.labels["wanfw.confighash"] === confighash
+      ? `recreated with image ${image!.id.slice(7, 19)}`
+      : "recreated";
+  return { step: `ensureContainer:${name}`, changed: true, detail };
 }
 
 function parseMemory(mem: string): number {

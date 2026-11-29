@@ -12,17 +12,22 @@ import { listPluginStatuses, readPluginStatus } from "./status/plugin-status.js"
 import { WILDCARD_CERT_NAME } from "./reconciler/plan-stage.js";
 import type { AuditLog } from "./audit-log.js";
 import type { DockerClient } from "./execute/docker-client.js";
-import type { PluginConnectionHolder } from "./admin-socket.js";
+import { updateErrorResponse, type PluginConnectionHolder, type UpdateControl } from "./admin-socket.js";
 import { runDoctorChecks } from "./doctor.js";
 import { readExposureStatus } from "./execute/exposure.js";
 import type { ReconcileOutcome } from "./reconciler/types.js";
 
 /**
- * Status socket (§2.2): read-only, pure validation, and two nudge-class
+ * Status socket (§2.2): read-only, pure validation, and a few nudge-class
  * triggers (`POST /nudge` and `POST /certs/:name/force-retry` -- the latter
  * clears cert-renewal retry bookkeeping and triggers a reconcile, and
  * performs no other mutation; see docs/internal/t6-decisions.md for why that stays
- * within invariant #4's spirit). No other route may mutate state. This
+ * within invariant #4's spirit). The image-update pair is the same class:
+ * `POST /updates/:id/check` asks the registry now, and
+ * `POST /updates/:id/apply` installs only the update the checker already
+ * found for the image name the service is configured (and, if it needs
+ * host access, approved) with -- never a version that was rolled back,
+ * never a different image. No other route may mutate state. This
  * fixed route set is the enforcement surface for invariant #4 -- the
  * allowlist test in status-socket.test.ts must stay green forever; do not
  * add routes here without updating that test's intent.
@@ -58,6 +63,9 @@ export const STATUS_SOCKET_ROUTE_ALLOWLIST: ReadonlyArray<{ method: string; path
   { method: "GET", path: "/doctor" },
   { method: "GET", path: "/containers/:name/logs" },
   { method: "GET", path: "/containers/:name/stats" },
+  { method: "GET", path: "/status/updates" },
+  { method: "POST", path: "/updates/:id/check" },
+  { method: "POST", path: "/updates/:id/apply" },
 ];
 
 export interface NudgeState {
@@ -92,9 +100,39 @@ export function buildStatusSocketRouter(
     recentRuns?: (limit: number) => ReconcileOutcome[];
     /** Fired after POST /certs/:name/force-retry clears the renewal backoff -- main.ts wires this to its own reconcile-trigger source, same pattern as onNudge. */
     onCertForceRetry?: () => void;
+    /** The image updater: read its status, check now, install a found update. */
+    updates?: Pick<UpdateControl, "snapshot" | "check" | "apply">;
   },
 ): JsonUdsRouter {
   const router = new JsonUdsRouter();
+
+  router.register("GET", "/status/updates", async () => {
+    if (!extra?.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    return { status: 200, body: extra.updates.snapshot() };
+  });
+
+  router.register("POST", "/updates/:id/check", async ({ params }) => {
+    if (!extra?.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    const id = params.id!;
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) return { status: 400, body: { error: "usage", message: "not a service id" } };
+    try {
+      const [service] = await extra.updates.check(id);
+      return { status: 200, body: { service } };
+    } catch (err) {
+      return updateErrorResponse(err);
+    }
+  });
+
+  router.register("POST", "/updates/:id/apply", async ({ params }) => {
+    if (!extra?.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    const id = params.id!;
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) return { status: 400, body: { error: "usage", message: "not a service id" } };
+    try {
+      return { status: 200, body: await extra.updates.apply(id, "tier1") };
+    } catch (err) {
+      return updateErrorResponse(err);
+    }
+  });
 
   router.register("GET", "/status", async () => ({
     status: 200,

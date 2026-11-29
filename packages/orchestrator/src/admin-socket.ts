@@ -1,4 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
+import { UpdateError, type UpdateJob } from "./updates/job.js";
 import { join } from "node:path";
 import { JsonUdsRouter } from "./uds-server.js";
 import type { HeartbeatState } from "./heartbeat.js";
@@ -40,6 +41,20 @@ export interface PluginConnectionHolder {
   connection?: JsonRpcConnection;
 }
 
+/** What the sockets need from the image updater. */
+export type UpdateControl = Pick<UpdateJob, "snapshot" | "check" | "apply" | "rollback">;
+
+const SERVICE_ID = /^[a-z0-9][a-z0-9-]*$/;
+
+/** Maps updater errors to HTTP: unknown service 404, not possible right now 409, Docker/registry failure 502. */
+export function updateErrorResponse(err: unknown): { status: number; body: { error: string; message: string } } {
+  if (err instanceof UpdateError) {
+    const status = err.code === "not-found" ? 404 : err.code === "conflict" ? 409 : 502;
+    return { status, body: { error: err.code, message: err.message } };
+  }
+  return { status: 500, body: { error: "internal", message: (err as Error).message } };
+}
+
 export interface AdminSocketDeps {
   heartbeat: HeartbeatState;
   signingKeyHolder: SigningKeyHolder;
@@ -64,6 +79,8 @@ export interface AdminSocketDeps {
   probeNetwork?: (mode: "macvlan", parent: string) => Promise<{ ok: boolean; reason?: string }>;
   /** `wanfwctl cert renew <name>`: the renewal job is kicked so the retry happens now, not at the next 60s tick. */
   onCertRenewRequested?: (name: string) => void;
+  /** The image updater (`wanfwctl updates`, `update`, `update check`, `update rollback`). */
+  updates?: UpdateControl;
   /** The orchestrator image's own built-in bundles. When present (every real deployment), `trust-builtins` trusts these bytes rather than the pluginhost's copy -- the same source boot-time built-in upgrades use. */
   builtinsDir?: string;
 }
@@ -520,6 +537,48 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
   router.register("POST", "/reconcile", async () => {
     deps.onReconcileRequested?.();
     return { status: 200, body: { requested: true } };
+  });
+
+  // -- image updates ------------------------------------------------------------
+  router.register("GET", "/updates", async () => {
+    if (!deps.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    return { status: 200, body: deps.updates.snapshot() };
+  });
+
+  // Check now (one service, or every service whose updates aren't off).
+  router.register("POST", "/updates/check", async ({ body }) => {
+    if (!deps.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    const serviceId = (body as { serviceId?: unknown } | undefined)?.serviceId;
+    if (serviceId !== undefined && (typeof serviceId !== "string" || !SERVICE_ID.test(serviceId))) {
+      return { status: 400, body: { error: "usage", message: "serviceId must be a service id" } };
+    }
+    try {
+      return { status: 200, body: { services: await deps.updates.check(serviceId as string | undefined) } };
+    } catch (err) {
+      return updateErrorResponse(err);
+    }
+  });
+
+  router.register("POST", "/updates/:id/apply", async ({ params }) => {
+    if (!deps.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    const id = params.id!;
+    if (!SERVICE_ID.test(id)) return { status: 400, body: { error: "usage", message: "not a service id" } };
+    try {
+      return { status: 200, body: await deps.updates.apply(id, "wanfwctl") };
+    } catch (err) {
+      return updateErrorResponse(err);
+    }
+  });
+
+  router.register("POST", "/updates/:id/rollback", async ({ params }) => {
+    if (!deps.updates) return { status: 503, body: { error: "unavailable", message: "image updater not wired" } };
+    const id = params.id!;
+    if (!SERVICE_ID.test(id)) return { status: 400, body: { error: "usage", message: "not a service id" } };
+    try {
+      return { status: 200, body: await deps.updates.rollback(id) };
+    } catch (err) {
+      return updateErrorResponse(err);
+    }
   });
 
   // Retry a cert's issuance now: clears its failure backoff and kicks the

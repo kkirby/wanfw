@@ -68,6 +68,41 @@
       "additionalProperties": false,
       "title": "Web address",
       "description": "How the service is reached over HTTPS."
+    },
+    "updates": {
+      "type": "object",
+      "title": "Image updates",
+      "description": "Keeping this service's image up to date. Anything left empty uses wanfw's defaults (notify; checked daily).",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "notify",
+            "auto"
+          ],
+          "title": "When a new version comes out",
+          "description": "notify: show that an update is available and wait for you. auto: install it (inside the install window, if set) and roll back automatically if the new version fails within 10 minutes. off: never check. For a service that needs approval (host access), switching to auto needs a new approval."
+        },
+        "check": {
+          "type": "string",
+          "enum": [
+            "hourly",
+            "6h",
+            "daily",
+            "weekly"
+          ],
+          "title": "How often to check",
+          "description": "How often to ask the image's registry whether its tag points at a newer version. Images built on this machine are checked for rebuilds every minute instead."
+        },
+        "window": {
+          "type": "string",
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d-([01]\\d|2[0-3]):[0-5]\\d$",
+          "title": "Install window",
+          "description": "auto only: install updates only between these times, in the host's time zone, e.g. 03:00-05:00 (may cross midnight). Empty means any time."
+        }
+      },
+      "additionalProperties": false
     }
   },
   "required": [

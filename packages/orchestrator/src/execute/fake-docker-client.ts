@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { dockerAllocatableAddresses, macForIp } from "../ipam/cidr.js";
 import type {
   ContainerInspection,
@@ -8,12 +9,14 @@ import type {
   DockerContainerInfo,
   DockerNetworkInfo,
   DockerVolumeInfo,
+  ImageInfo,
   NetworkDriverOptions,
   NetworkInspection,
 } from "./docker-client.js";
 
 interface FakeContainerDetail {
   image: string;
+  imageId?: string;
   exitCode?: number;
   restartCount: number;
   health?: string;
@@ -29,7 +32,15 @@ interface FakeContainerDetail {
  *   ("network X not found");
  * - every attachment gets an address from that network's range the way
  *   Docker's IPAM picks one (or the pinned one, if requested), and a MAC;
- * - removing a network that still has containers attached fails.
+ * - removing a network that still has containers attached fails;
+ * - images live in a local store keyed by id, found by tag, `repo@digest`
+ *   or id; a pull fetches what the simulated registry serves for that tag
+ *   and moves the tag (the old image keeps its id but loses the name);
+ *   images in use can't be removed.
+ *
+ * Unknown images are lenient by default: creating or pulling one that was
+ * never published makes up a stable image for it (as if the registry had
+ * it), so tests that don't care about images needn't set any up.
  */
 export class FakeDockerClient implements DockerClient {
   networks = new Map<string, DockerNetworkInfo>();
@@ -47,6 +58,16 @@ export class FakeDockerClient implements DockerClient {
   logsResult = "";
   statsCalls: string[] = [];
   statsResult: ContainerStats = { cpuPercent: 0, memoryBytes: 0, memoryLimitBytes: 0 };
+  /** Local images by id. */
+  images = new Map<string, ImageInfo>();
+  /** What the simulated registry serves for each tag (normalized `repo:tag`). */
+  registry = new Map<string, { id: string; digest: string }>();
+  pullCalls: string[] = [];
+  registryCalls: string[] = [];
+  /** When set, every pull fails with this message. */
+  pullError?: string;
+  /** When false, pulling or creating from an image the registry doesn't have fails like Docker does. */
+  lenientImages = true;
   private nextId = 1;
   private nextBridgeSubnet = 18;
   private bridgeSubnets = new Map<string, string>();
@@ -84,10 +105,19 @@ export class FakeDockerClient implements DockerClient {
 
   async createContainer(options: CreateContainerOptions) {
     if (this.containers.has(options.name)) throw new Error(`Conflict. The container name "/${options.name}" is already in use`);
+    if (!(await this.inspectImage(options.image))) await this.pullImage(options.image);
+    const image = (await this.inspectImage(options.image))!;
     this.createdContainers.push(options);
-    const info: DockerContainerInfo = { id: `ctr-${this.nextId++}`, name: options.name, labels: options.labels, networks: [], state: "created" };
+    const info: DockerContainerInfo = {
+      id: `ctr-${this.nextId++}`,
+      name: options.name,
+      labels: options.labels,
+      networks: [],
+      state: "created",
+      imageId: image.id,
+    };
     this.containers.set(options.name, info);
-    this.details.set(info.id, { image: options.image, restartCount: 0, attachments: new Map() });
+    this.details.set(info.id, { image: options.image, imageId: image.id, restartCount: 0, attachments: new Map() });
     const primary = options.networkMode ?? options.primaryNetwork;
     if (primary && primary !== "host" && primary !== "none" && !primary.startsWith("container:")) {
       try {
@@ -153,6 +183,7 @@ export class FakeDockerClient implements DockerClient {
       restartCount: detail?.restartCount ?? 0,
       ...(detail?.health ? { health: detail.health } : {}),
       image: detail?.image ?? "",
+      ...(detail?.imageId ? { imageId: detail.imageId } : {}),
       labels: info.labels,
       networks: Object.fromEntries(detail?.attachments ?? []),
     };
@@ -204,7 +235,93 @@ export class FakeDockerClient implements DockerClient {
     return { ok: true, reason: undefined };
   }
 
+  async inspectImage(ref: string): Promise<ImageInfo | undefined> {
+    const direct = this.images.get(ref);
+    if (direct) return { ...direct };
+    const tag = normalizeTag(ref);
+    for (const image of this.images.values()) {
+      if (image.repoTags.includes(tag) || image.repoDigests.includes(ref)) return { ...image };
+    }
+    return undefined;
+  }
+
+  async pullImage(ref: string): Promise<void> {
+    this.pullCalls.push(ref);
+    if (this.pullError) throw new Error(this.pullError);
+    const at = ref.indexOf("@");
+    if (at > 0) {
+      // By digest: whatever the registry served under that digest at some point.
+      const repo = ref.slice(0, at);
+      const digest = ref.slice(at + 1);
+      const known = [...this.images.values()].find((i) => i.repoDigests.includes(ref));
+      if (known) return;
+      const served = [...this.registry.entries()].find(([tag, e]) => e.digest === digest && repoOf(tag) === repo);
+      if (!served) {
+        if (!this.lenientImages) throw new Error(`manifest for ${ref} not found: manifest unknown`);
+        this.storeImage({ id: fakeId(`image:${ref}`), repoTags: [], repoDigests: [ref] });
+        return;
+      }
+      this.storeImage({ id: served[1].id, repoTags: [], repoDigests: [ref] });
+      return;
+    }
+    const tag = normalizeTag(ref);
+    let served = this.registry.get(tag);
+    if (!served) {
+      if (!this.lenientImages) throw new Error(`pull access denied for ${repoOf(tag)}, repository does not exist or may require 'docker login'`);
+      served = { id: fakeId(`image:${tag}`), digest: fakeId(`digest:${tag}`) };
+      this.registry.set(tag, served);
+    }
+    this.moveTag(tag);
+    const existing = this.images.get(served.id);
+    const digestRef = `${repoOf(tag)}@${served.digest}`;
+    this.storeImage({
+      id: served.id,
+      repoTags: [...new Set([...(existing?.repoTags ?? []), tag])],
+      repoDigests: [...new Set([...(existing?.repoDigests ?? []), digestRef])],
+    });
+  }
+
+  async registryDigest(ref: string): Promise<string> {
+    this.registryCalls.push(ref);
+    const served = this.registry.get(normalizeTag(ref));
+    if (!served) throw new Error(`errors: denied: requested access to the resource is denied`);
+    return served.digest;
+  }
+
+  async removeImage(id: string): Promise<void> {
+    const image = this.images.get(id);
+    if (!image) throw new Error(`No such image: ${id}`);
+    const user = [...this.containers.values()].find((c) => c.imageId === id);
+    if (user) throw new Error(`conflict: unable to delete ${id.slice(7, 19)} (cannot be forced) - image is being used by running container ${user.id}`);
+    if (image.repoTags.length > 1) throw new Error(`conflict: unable to delete ${id.slice(7, 19)} (must be forced) - image is referenced in multiple repositories`);
+    this.images.delete(id);
+  }
   // -- test helpers ----------------------------------------------------------
+
+  /** Makes the simulated registry serve a new image under `ref`'s tag (what `docker push` would do). Returns its id and digest. */
+  publish(ref: string, version: string): { id: string; digest: string } {
+    const tag = normalizeTag(ref);
+    const entry = { id: fakeId(`image:${tag}:${version}`), digest: fakeId(`digest:${tag}:${version}`) };
+    this.registry.set(tag, entry);
+    return entry;
+  }
+
+  /** Simulates `docker build -t ref`: a new local-only image that takes the tag. Returns its id. */
+  buildLocal(ref: string, version: string): string {
+    const tag = normalizeTag(ref);
+    const id = fakeId(`local:${tag}:${version}`);
+    this.moveTag(tag);
+    this.storeImage({ id, repoTags: [tag], repoDigests: [] });
+    return id;
+  }
+
+  private moveTag(tag: string): void {
+    for (const image of this.images.values()) image.repoTags = image.repoTags.filter((t) => t !== tag);
+  }
+
+  private storeImage(image: ImageInfo): void {
+    this.images.set(image.id, image);
+  }
 
   /** Adds an unlabeled bystander container -- used to prove GC never touches non-wanfw-managed objects. */
   addBystanderContainer(name: string): void {
@@ -261,4 +378,21 @@ export class FakeDockerClient implements DockerClient {
       mac: pin?.mac ?? macForIp(ipv4),
     });
   }
+}
+
+function fakeId(seed: string): string {
+  return `sha256:${createHash("sha256").update(seed).digest("hex")}`;
+}
+
+/** `nginx` -> `nginx:latest`; ids and `repo@digest` refs pass through. */
+function normalizeTag(ref: string): string {
+  if (ref.startsWith("sha256:") || ref.includes("@")) return ref;
+  const lastSlash = ref.lastIndexOf("/");
+  return ref.slice(lastSlash + 1).includes(":") ? ref : `${ref}:latest`;
+}
+
+function repoOf(tag: string): string {
+  const lastSlash = tag.lastIndexOf("/");
+  const colon = tag.indexOf(":", lastSlash + 1);
+  return colon === -1 ? tag : tag.slice(0, colon);
 }

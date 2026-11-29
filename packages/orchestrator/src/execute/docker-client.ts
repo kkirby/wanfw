@@ -25,6 +25,19 @@ export interface DockerContainerInfo {
   labels: Record<string, string>;
   networks: string[];
   state: string;
+  /** The exact image the container runs (`sha256:...`), whatever name it was created from. */
+  imageId?: string;
+}
+
+/** One local image, as `docker image inspect` reports it. */
+export interface ImageInfo {
+  /** The image's own id (`sha256:...`). */
+  id: string;
+  /** Names that currently point at it (`repo:tag`); empty once a newer pull or build takes the tag. */
+  repoTags: string[];
+  /** `repo@sha256:...` for every registry it was pulled from; empty for images built locally. */
+  repoDigests: string[];
+  created?: string;
 }
 
 export interface CreateContainerOptions {
@@ -94,6 +107,8 @@ export interface ContainerInspection {
   /** Healthcheck status (healthy/unhealthy/starting), when the image defines one. */
   health?: string;
   image: string;
+  /** The exact image the container runs (`sha256:...`). */
+  imageId?: string;
   labels: Record<string, string>;
   networks: Record<string, ContainerNetworkAttachment>;
 }
@@ -167,6 +182,20 @@ export interface DockerClient {
   containerStats(id: string): Promise<ContainerStats>;
   removeNetwork(id: string): Promise<void>;
   removeVolume(name: string): Promise<void>;
+
+  /** A local image by tag, `repo@digest` or id; undefined if Docker doesn't have it. */
+  inspectImage(ref: string): Promise<ImageInfo | undefined>;
+  /** `docker pull` (the daemon does the network access; the orchestrator itself has none). */
+  pullImage(ref: string): Promise<void>;
+  /**
+   * The digest the registry currently serves for a tag, asked through the
+   * daemon (`GET /distribution/<ref>/json`) -- one manifest lookup, no
+   * layers downloaded. For a multi-arch image this is the index digest,
+   * the same value a pull records in RepoDigests.
+   */
+  registryDigest(ref: string): Promise<string>;
+  /** Removes an image by id. Never forced: Docker refuses if a container still uses it or several names point at it. */
+  removeImage(id: string): Promise<void>;
 
   /**
    * `net.probeNetwork` (T5.2, ADR-1): attempts to actually create a
@@ -306,19 +335,14 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
         labels: match.Labels ?? {},
         networks: Object.keys(match.NetworkSettings?.Networks ?? {}),
         state: match.State,
+        ...(match.ImageID ? { imageId: match.ImageID } : {}),
       };
     },
 
     async createContainer(options) {
-      const images = await docker.listImages({ filters: JSON.stringify({ reference: [options.image] }) });
-      if (images.length === 0) {
-        await new Promise<void>((resolve, reject) => {
-          docker.pull(options.image, (err: Error | null, stream: NodeJS.ReadableStream) => {
-            if (err) return reject(err);
-            docker.modem.followProgress(stream, (progressErr: Error | null) => (progressErr ? reject(progressErr) : resolve()));
-          });
-        });
-      }
+      // Inspect, not a `reference` list filter: the image may be named by
+      // id (`sha256:...`) or `repo@digest`, which that filter doesn't match.
+      if (!(await this.inspectImage(options.image))) await this.pullImage(options.image);
       // Structured HostConfig.Mounts, not the legacy Binds string array:
       // Binds is bind-mount-shaped and (contrary to the CLI's `-v` shorthand
       // translation) does not reliably attach named volumes when driving
@@ -426,6 +450,7 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
         ...(info.State?.StartedAt && !info.State.StartedAt.startsWith("0001-") ? { startedAt: info.State.StartedAt } : {}),
         ...(info.State?.Health?.Status ? { health: info.State.Health.Status } : {}),
         image: info.Config?.Image ?? "",
+        ...(info.Image ? { imageId: info.Image } : {}),
         labels: info.Config?.Labels ?? {},
         networks,
       };
@@ -456,6 +481,7 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
         labels: c.Labels ?? {},
         networks: Object.keys(c.NetworkSettings?.Networks ?? {}),
         state: c.State,
+        ...(c.ImageID ? { imageId: c.ImageID } : {}),
       }));
     },
 
@@ -479,6 +505,41 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
 
     async removeVolume(name) {
       await docker.getVolume(name).remove();
+    },
+
+    async inspectImage(ref) {
+      try {
+        const info = await docker.getImage(ref).inspect();
+        return {
+          id: info.Id,
+          repoTags: info.RepoTags ?? [],
+          repoDigests: info.RepoDigests ?? [],
+          ...(info.Created ? { created: info.Created } : {}),
+        };
+      } catch (err) {
+        if ((err as { statusCode?: number }).statusCode === 404) return undefined;
+        throw err;
+      }
+    },
+
+    async pullImage(ref) {
+      await new Promise<void>((resolve, reject) => {
+        docker.pull(ref, (err: Error | null, stream: NodeJS.ReadableStream) => {
+          if (err) return reject(err);
+          docker.modem.followProgress(stream, (progressErr: Error | null) => (progressErr ? reject(progressErr) : resolve()));
+        });
+      });
+    },
+
+    async registryDigest(ref) {
+      const info = await docker.getImage(ref).distribution();
+      const digest = info?.Descriptor?.digest;
+      if (!digest) throw new Error(`the registry returned no digest for ${ref}`);
+      return digest;
+    },
+
+    async removeImage(id) {
+      await docker.getImage(id).remove({ force: false });
     },
 
     async probeMacvlan(parent) {

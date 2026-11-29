@@ -22,6 +22,8 @@ export const SECURITY_RELEVANT_TYPES = new Set([
   "secret.unset",
   "plugin.invoke.refused",
   "framework.uninstall",
+  "image.update",
+  "image.rollback",
 ]);
 
 export interface AuditEntryInput {

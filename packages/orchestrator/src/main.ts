@@ -1,4 +1,5 @@
-import { mkdirSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Server } from "node:http";
 import { createLogger } from "./logger.js";
 import { resolvePaths } from "./paths.js";
@@ -30,6 +31,8 @@ import {
 import { buildRealDockerClient } from "./execute/index.js";
 import { listCerts, listStoredCertSummaries, readRenewalState, removeCert, writeRenewalState } from "./certs/store.js";
 import { RenewalJob } from "./renewal/job.js";
+import { UpdateJob } from "./updates/job.js";
+import type { ImageTargetsHolder } from "./reconciler/execute-stage.js";
 import { cleanupChallengeRecords } from "./host-api/challenge-cleanup.js";
 import { createKeyedMutex } from "./host-api/dispatcher.js";
 import type { CertRequirementsHolder } from "./reconciler/plan-stage.js";
@@ -179,6 +182,30 @@ const renewalJob = new RenewalJob({
   minSpacingMs: Number(process.env.WANFW_CERT_MIN_SPACING_MS) || 120_000,
 });
 
+// Image updates (updates/job.ts): checks each service's image per its update
+// policy, installs updates (auto, or on request), watches and rolls back.
+const imageTargets: ImageTargetsHolder = { targets: new Map(), serviceIds: new Set(), ready: false };
+const updateJob = new UpdateJob({
+  store: stateStore,
+  docker: dockerClient,
+  targets: imageTargets,
+  statusDir: paths.statusDir,
+  log,
+  auditLog,
+  onPinChanged: () => void reconcileEngine.trigger("image-update"),
+  readServiceError: (serviceId) => {
+    try {
+      const doc = JSON.parse(readFileSync(join(paths.statusDir, "services", `${serviceId}.json`), "utf8")) as { lastError?: { message?: string } };
+      return doc.lastError?.message;
+    } catch {
+      return undefined;
+    }
+  },
+  // The integration suite shortens these.
+  ...(Number(process.env.WANFW_UPDATE_TICK_MS) ? { tickMs: Number(process.env.WANFW_UPDATE_TICK_MS) } : {}),
+  ...(Number(process.env.WANFW_UPDATE_WATCH_MS) ? { watchMs: Number(process.env.WANFW_UPDATE_WATCH_MS) } : {}),
+});
+
 // Reconcile engine (T3.4-T3.9): level-triggered, single-flight, coalescing.
 // Every stage is real now (T3.1/T3.3/T3.5-T3.9) -- load, resolve, plan,
 // validate, gate, execute, observe -- the full pipeline shape from §7.
@@ -195,6 +222,7 @@ const reconcileEngine = new ReconcileEngine({
       proxycfgDir: paths.proxycfgDir,
       certsVolumeName: paths.certsVolumeName,
       proxycfgVolumeName: paths.proxycfgVolumeName,
+      imageTargets,
     }),
     buildObserveStage({
       store: stateStore,
@@ -250,6 +278,7 @@ const statusServer: Server = listenOnUnixSocket(
     onNudge: () => void reconcileEngine.trigger("nudge"),
     recentRuns: (limit) => reconcileEngine.recentOutcomes(limit),
     onCertForceRetry: () => void renewalJob.kick("force-retry", { bypassSpacing: true }),
+    updates: updateJob,
   }),
   paths.statusSocketPath,
   0o660,
@@ -283,6 +312,7 @@ const adminServer: Server = listenOnUnixSocket(
     builtinsDir: paths.builtinsDir,
     onCertRenewRequested: () => void renewalJob.kick("cert-renew", { bypassSpacing: true }),
     onReconcileRequested: () => void reconcileEngine.trigger("wanfwctl"),
+    updates: updateJob,
   }),
   paths.adminSocketPath,
   0o600,
@@ -357,12 +387,15 @@ const timerTrigger = setInterval(() => void reconcileEngine.trigger("timer"), 60
 // requirements exist), then every 60s.
 renewalJob.start();
 void renewalJob.kick("boot");
+updateJob.start();
+void updateJob.kick();
 
 function shutdown(signal: string): void {
   log.info("shutting down", { signal });
   heartbeat.stop();
   clearInterval(timerTrigger);
   renewalJob.stop();
+  updateJob.stop();
   void desiredStateWatcher.stop();
   statusServer.close();
   adminServer.close();
