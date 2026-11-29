@@ -38,6 +38,7 @@ Do those three things, then add your first service in the web UI. **[docs/operat
 wanfwctl status            # is everything up? what's the proxy's address? what's wrong?
 wanfwctl services          # one line per service: phase, hostname, container, cert, problem
 wanfwctl approve           # review and approve a service that's waiting for host access
+wanfwctl updates           # which services have a newer image; `wanfwctl update <service>` installs it
 wanfwctl logs <service>    # a service's container logs (`logs proxy` for the proxy)
 wanfwctl doctor            # check everything, with the fix for each failure
 wanfwctl upgrade           # pull, rebuild, restart; built-in plugins re-trust themselves

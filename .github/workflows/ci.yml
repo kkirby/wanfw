@@ -57,13 +57,15 @@ jobs:
   #   pebble-e2e          real ACME DNS-01 against Pebble, both cert modes, renewal, mode switch, TXT cleanup
   #   macvlan             pinned proxy IP/MAC, adoption across upgrade, stable across service changes,
   #                       per-service fault isolation (dummy parent interface)
+  #   updates             image pins, notify/auto updates from a local registry, rollback of a
+  #                       crashing version and skipping it, local rebuild detection
   integration:
     runs-on: ubuntu-latest
     needs: image-build
     strategy:
       fail-fast: false
       matrix:
-        suite: [run, m1-plugin-runtime, pebble-e2e, macvlan]
+        suite: [run, m1-plugin-runtime, pebble-e2e, macvlan, updates]
     name: integration (${{ matrix.suite }})
     steps:
       - uses: actions/checkout@v4

@@ -95,6 +95,29 @@ Another macvlan network already uses that parent interface with the same subnet 
 
 It shouldn't: the address and MAC are pinned. `wanfwctl status` shows "(pinned)". If Docker reports a different address than planned, status prints a `problem:` line ("the proxy is at X, but wanfw planned Y"), and the next reconcile re-pins it. If the network itself was changed outside wanfw, `wanfwctl doctor`'s `exposure` check says what differs. To set the address explicitly, see `network.macvlan.proxyIp` in the [operator guide](operator-guide.md#finding-the-proxys-address).
 
+## A service was rolled back after an update
+
+`wanfwctl updates`, or the service's Status tab, shows the reason, e.g. "the new version keeps restarting". The previous version is running again, and that version won't be installed automatically. When the publisher ships a fix, it's offered as normal.
+
+- To see what was wrong, run `wanfwctl update <service>` to reinstall the skipped version on purpose. Then check `wanfwctl logs <service>` while it runs. It's still watched, and rolled back again if it fails.
+- If the new version needs a config change (a new environment variable, a moved data path), make it in Settings first, then run `wanfwctl update <service>`.
+
+## Update checks fail
+
+`wanfwctl updates` shows "check failed: ...", retried within the hour.
+
+- **"toomanyrequests"**: Docker Hub's anonymous rate limit. Checks run one at a time, so this usually means something else on the host pulls a lot. Check less often (`wanfwctl config set updates.check 6h`), or log the host's Docker into Docker Hub.
+- **"denied" / "not found"**: the image is private or was renamed. wanfw has no registry credentials, so private images can't be checked. Set that service's updates to `off`.
+- **The host has no internet access**: checks go through Docker on the host, so the host needs to reach the registry.
+
+## I switched a service to auto and now it's waiting for approval
+
+That's expected for a service with host access (bind mounts, devices, ...): automatic updates are part of what you approve. It keeps running as it is. Run `wanfwctl approve <service>` to allow it.
+
+## I rebuilt an image and the service didn't change
+
+Services run the exact image they were deployed with. With updates set to `notify` (the default), a rebuild shows as "rebuilt image available". Install it with `wanfwctl update <service>`, or set the service's updates to `auto` so rebuilds install on their own within a minute. With updates `off`, nothing is checked, but `wanfwctl update <service>` still works.
+
 ## I changed something and nothing happened
 
 - **Check when the last reconcile ran.** `wanfwctl status` shows "last reconcile Ns ago". Reconciles run on every change and at least every minute. If the last one is old, `wanfwctl doctor`'s `reconcile` check warns. Look at `docker logs wanfw-orchestrator`.
@@ -135,4 +158,4 @@ The orchestrator and pluginhost images were built from different checkouts (one 
 
 ## Reporting a bug
 
-Include `wanfwctl status --json`, `wanfwctl doctor`, `wanfwctl services --json`, and the last few minutes of `docker logs wanfw-orchestrator`. Secrets never appear in any of them.
+Include `wanfwctl status --json`, `wanfwctl doctor`, `wanfwctl services --json`, `wanfwctl updates --json`, and the last few minutes of `docker logs wanfw-orchestrator`. Secrets never appear in any of them.

@@ -1,0 +1,7 @@
+# Overlay for test/integration/updates.sh: a fast update job (5s passes,
+# 45s watch) so the suite runs in minutes, not hours.
+services:
+  orchestrator:
+    environment:
+      WANFW_UPDATE_TICK_MS: "5000"
+      WANFW_UPDATE_WATCH_MS: "45000"

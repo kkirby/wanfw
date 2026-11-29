@@ -201,12 +201,64 @@ wanfwctl plan revoke <hash>        # take an approval back; the service stops at
 wanfwctl config set strictApprovals all       # require approval for every service, not just powerful ones
 ```
 
-## 8. Everyday commands
+## 8. Keeping images up to date
+
+Each service runs one exact image: the one its tag pointed at when it was deployed or last updated. It only changes version when wanfw updates it. Running `docker pull` or rebuilding an image doesn't change what a running service uses.
+
+Each service has an update setting (Settings tab → **Image updates**):
+
+| Setting | Choices | Default |
+|---|---|---|
+| When a new version comes out | `notify`: show it and wait for you. `auto`: install it, roll back if it fails. `off`: never check. | notify |
+| How often to check | hourly, every 6 hours, daily, weekly | daily |
+| Install window (auto only) | e.g. `03:00-05:00`, in the host's time zone; can cross midnight | any time |
+
+Anything a service leaves empty comes from the framework-wide defaults:
+
+```sh
+wanfwctl config set updates.mode notify       # off | notify | auto
+wanfwctl config set updates.check daily       # hourly | 6h | daily | weekly
+wanfwctl config set updates.window 03:00-05:00   # or: none
+```
+
+**How checking works.**
+- Once per check interval, wanfw asks the image's registry which version its tag points at now. Docker makes the request, and nothing is downloaded.
+- Checks run one service at a time, spread over a few minutes.
+- A failed check is shown and retried within the hour.
+- Images you build on this machine have no registry to ask, so wanfw watches them for rebuilds every minute instead. With `auto`, rebuilding the image is all it takes to update the service.
+
+**How installing works.**
+1. wanfw downloads the new image.
+2. It recreates the container from the new image.
+3. It watches the container for 10 minutes.
+
+If in those 10 minutes the new version restarts, exits, turns unhealthy, or never comes up, wanfw puts the previous image back. It then skips that version, so it isn't installed again automatically. The next newer version is offered as normal. `auto` installs one service per minute at most, so several updates never land at once.
+
+```sh
+wanfwctl updates                    # every service: setting, last check, what's waiting
+wanfwctl update <service>           # check and install now
+wanfwctl update check [service]     # ask the registry now (all services if none given)
+wanfwctl update rollback <service>  # back to the previous image; skips the current one
+```
+
+The web UI shows the same thing: the Overview counts and badges services with updates waiting, and each service's Status tab has an **Image updates** card with **Check now** and **Update now**. Update now installs only an update the checker has already found. It can't install a version that was rolled back, or a different image. To reinstall a skipped version on purpose, run `wanfwctl update <service>`.
+
+**Services that need approval.** For a service with host access (bind mounts, devices, ...), switching to `auto` changes what you approve. From then on, new versions from the image's publisher run with that access without anyone looking first. So turning on `auto` for such a service parks it until you run `wanfwctl approve <service>`, which says "updates install automatically". It keeps running as it is meanwhile. Installing updates after that needs no new approval, because the image name is the same. Existing approvals aren't affected unless you turn `auto` on.
+
+**Disk space.** After a good update, the previous image is kept 7 days for a quick rollback, then removed. wanfw only removes images it replaced, and only once nothing uses them. Rolling back after that downloads the old version again by its digest.
+
+**What isn't covered.**
+- wanfw itself and the proxy's Caddy image update with `wanfwctl upgrade`.
+- Private registries aren't supported: wanfw has no registry credentials.
+- Updates stay within one tag: `jellyfin:10.9` never becomes `10.10`. Change the image in the service's settings for that.
+
+## 9. Everyday commands
 
 ```sh
 wanfwctl status                # framework health, last reconcile, proxy address, forward lines, problems
 wanfwctl services              # all services, one line each
-wanfwctl service show <id>     # one service: container, image, cert, last error
+wanfwctl service show <id>     # one service: container, image, cert, last error, updates
+wanfwctl updates               # image updates: what's waiting, last checks, rollbacks
 wanfwctl logs <id>             # container logs (--tail N); `wanfwctl logs proxy` for the proxy
 wanfwctl reconcile             # reconcile now instead of waiting (it runs on every change and every 60s)
 wanfwctl doctor                # check everything
@@ -226,7 +278,7 @@ Every listing command takes `--json`. The web UI shows the same information live
 
 It exits non-zero (code 4) if anything failed.
 
-## 9. Secrets
+## 10. Secrets
 
 DNS credentials live in the orchestrator's secrets store, never in files the web UI can read.
 
@@ -237,7 +289,7 @@ printf %s 'new-key' | wanfwctl secret set dns-namecheap/api-key
 
 Values are only accepted on stdin. Passing one as an argument is refused, because arguments show up in shell history and `ps`.
 
-## 10. Upgrading
+## 11. Upgrading
 
 ```sh
 wanfwctl upgrade              # git pull --ff-only, rebuild, restart, show status
@@ -246,7 +298,7 @@ wanfwctl upgrade --no-pull    # rebuild what's checked out
 
 Services keep running. The proxy is only recreated if its own configuration changed, and it keeps its address. **Built-in plugins upgrade themselves**: on start, the orchestrator compares each built-in in its image with the trusted copy and re-trusts any that changed. Old grants are revoked, the new manifest's grants are applied, and it's all audited, with no manual step. This never applies to plugins you uploaded yourself, plugins you untrusted, or test-only plugins.
 
-## 11. Backup and restore
+## 12. Backup and restore
 
 Everything lives in Docker volumes (compose prefixes them with `wanfw_`):
 
@@ -273,7 +325,7 @@ docker compose -f deploy/docker-compose.yml start
 
 To restore, extract each archive into a fresh volume of the same name before `install.sh`. For example: `docker run --rm -v wanfw_wanfw_state:/v -v "$PWD/backup":/b busybox tar xzf /b/state.tgz -C /v`. Back up service data volumes the same way, ideally with that service stopped.
 
-## 12. Removing things
+## 13. Removing things
 
 **A service:** delete it from its page in the web UI. Its container and network are removed at the next reconcile. Its named volumes are kept unless you tick "Also delete named volumes". wanfw only ever removes objects carrying its own labels.
 
@@ -288,7 +340,7 @@ sudo rm /usr/local/bin/wanfwctl
 
 Run `wanfwctl uninstall` first. It works through the orchestrator, and `docker compose down` can't see what the orchestrator created. If the orchestrator is broken, clean up by label instead: `docker ps -a --filter label=wanfw.managed=true`, and the same for `network ls` and `volume ls`.
 
-## 13. Exit codes
+## 14. Exit codes
 
 | Code | Meaning |
 |---|---|
@@ -301,7 +353,7 @@ Run `wanfwctl uninstall` first. It works through the orchestrator, and `docker c
 | 6 | refused: hash mismatch, capability violation, audit tampering detected |
 | 7 | can't reach the orchestrator |
 
-## 14. Other commands
+## 15. Other commands
 
 ```sh
 wanfwctl plugin list | show <id>            # trusted plugins and their grants

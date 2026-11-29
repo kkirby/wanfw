@@ -50,7 +50,7 @@ A plugin only runs once it's **trusted**. Trust pins its exact bytes (SHA-256) a
 
 ## The reconcile loop
 
-The loop runs on every desired-state change, on `wanfwctl reconcile` or a nudge, after a certificate is issued, and every 60 seconds. Runs never overlap, and triggers that arrive mid-run are coalesced into the next one.
+The loop runs on every desired-state change, on `wanfwctl reconcile` or a nudge, after a certificate is issued or an image update moves a service's image, and every 60 seconds. Runs never overlap, and triggers that arrive mid-run are coalesced into the next one.
 
 | Stage | What happens |
 |---|---|
@@ -82,15 +82,30 @@ That's why switching cert modes or adding a service never leaves a route without
 
 The DNS provider writes go through the orchestrator's DNS broker, one at a time per zone. The Namecheap plugin rewrites the whole zone on every change (that's Namecheap's API), so it re-reads the zone first and refuses to write if anything besides the target record would change.
 
+## The image update job
+
+Each service runs one exact image, recorded by image id when it's first deployed. On upgrade from an older wanfw, the id it's already running is recorded, so nothing restarts. EXECUTE creates the container from that recorded image, and recreates it whenever the record changes. That's the only way a service changes version. A tag that now points somewhere else locally (a rebuild, a `docker pull`) changes nothing by itself.
+
+The update job runs every minute, alongside the reconcile loop, and follows each service's update policy:
+- It compares the local image for each tag with the recorded one (rebuilds).
+- Once per check interval, one service per pass, it asks the registry for the tag's current digest. Docker makes the request (`/distribution`); the orchestrator still has no network of its own.
+- With `auto`, inside the install window, it installs at most one update per pass: pull, move the record, trigger a reconcile.
+- It watches a new version for 10 minutes. A restart, exit, unhealthy healthcheck or never coming up moves the record back, and that version is skipped.
+- It removes images it replaced once nothing uses them, keeping the previous one 7 days after a good update.
+
+Requests from `wanfwctl` and the web UI queue behind its passes.
+
+For services that need approval, the update mode is part of the approval projection when it's `auto`, so turning auto on needs a new approval.
+
 ## Where state lives
 
 | Volume | Written by | Holds |
 |---|---|---|
 | `wanfw_desired` | tier1 | Service documents (`services/<id>.json`); delete tombstones |
-| `wanfw_state` | orchestrator | SQLite: trust, grants, approvals, the framework document, IP allocations, the reconcile journal; the audit signing key |
+| `wanfw_state` | orchestrator | SQLite: trust, grants, approvals, the framework document, IP allocations, the reconcile journal, each service's exact image and update bookkeeping; the audit signing key |
 | `wanfw_secrets` | orchestrator | DNS credentials, the ACME account key (only via the admin socket or a granted plugin) |
 | `wanfw_certs` | orchestrator | Certificates by name and generation, plus per-certificate renewal state |
-| `wanfw_status` | orchestrator | Framework, service and exposure status documents (read by tier1) |
+| `wanfw_status` | orchestrator | Framework, service, exposure and image-update status documents (read by tier1) |
 | `wanfw_proxycfg` | orchestrator | The live Caddyfile (mounted into the proxy) |
 | `wanfw_bundles` / `wanfw_staging` | orchestrator / tier1 | Trusted plugin bundles / uploaded, not-yet-trusted bundles |
 | `wanfw_tier1state` | tier1 | The web UI's admin account and sessions |
