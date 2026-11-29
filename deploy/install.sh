@@ -54,6 +54,28 @@ if [ -n "$lan_ip" ]; then
   mv "$DEPLOY_DIR/.env.new" "$DEPLOY_DIR/.env"
 fi
 
+# The host's time zone name (e.g. America/Chicago), for image-update install
+# windows; empty if it can't be told.
+host_timezone() {
+  local tz=""
+  command -v timedatectl >/dev/null 2>&1 && tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+  [ -z "$tz" ] && [ -f /etc/timezone ] && tz="$(head -n1 /etc/timezone)"
+  [ -z "$tz" ] && [ -L /etc/localtime ] && tz="$(readlink /etc/localtime | sed 's#.*zoneinfo/##')"
+  printf '%s\n' "$tz"
+}
+
+# Records the host time zone in deploy/.env (read by docker compose), unless one is already set there.
+remember_timezone() {
+  local tz
+  tz="$(host_timezone)"
+  [ -n "$tz" ] || return 0
+  grep -q '^WANFW_TZ=' "$DEPLOY_DIR/.env" 2>/dev/null && return 0
+  printf 'WANFW_TZ=%s\n' "$tz" >>"$DEPLOY_DIR/.env"
+}
+remember_timezone
+tz_set="$(grep '^WANFW_TZ=' "$DEPLOY_DIR/.env" 2>/dev/null | cut -d= -f2- || true)"
+[ -n "$tz_set" ] && echo "  time zone (for update windows): $tz_set"
+
 step "Building and starting wanfw (the first build takes a few minutes)"
 docker compose -f docker-compose.yml up -d --build
 

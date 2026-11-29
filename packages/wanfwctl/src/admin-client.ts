@@ -13,6 +13,8 @@ export function adminRequest(
   method: string,
   path: string,
   body?: unknown,
+  /** Socket inactivity timeout. Long-running calls (image downloads) pass more. */
+  timeoutMs = 5_000,
 ): Promise<AdminRequestResult> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
@@ -24,7 +26,7 @@ export function adminRequest(
         headers: payload
           ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
           : {},
-        timeout: 5_000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks: Buffer[] = [];

@@ -50,6 +50,9 @@ services:
       WANFW_PROXYCFG_VOLUME_NAME: wanfw_wanfw_proxycfg
       # This host's LAN IP, for exact router instructions; install.sh writes it to deploy/.env.
       WANFW_HOST_LAN_IP: ${WANFW_HOST_LAN_IP:-}
+      # The host's time zone, so image-update install windows ("03:00-05:00") mean local time.
+      # install.sh and `wanfwctl upgrade` record it in deploy/.env.
+      TZ: ${WANFW_TZ:-UTC}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - wanfw_desired:/data/desired:ro

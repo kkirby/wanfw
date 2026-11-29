@@ -5,6 +5,10 @@ import { hostNetworkFromEnv, runInit } from "./init.js";
 import { formatStatus, type StatusBody } from "./format-status.js";
 import { formatCertList, type CertListBody } from "./format-certs.js";
 import { formatService, formatServices, type ServiceStatus } from "./format-services.js";
+import { formatServiceUpdate, formatUpdates, shortId, type ServiceUpdateStatus, type UpdatesBody } from "./format-updates.js";
+
+/** An image download can take minutes (a 1 GB Jellyfin image on a slow link). */
+const UPDATE_TIMEOUT_MS = 20 * 60_000;
 
 export interface CliDeps {
   adminSocketPath: string;
@@ -132,10 +136,17 @@ async function withAdminRequest(
   path: string,
   body: unknown,
   onOk: (responseBody: unknown) => void,
+  opts: { timeoutMs?: number; readableErrors?: boolean } = {},
 ): Promise<void> {
   try {
-    const res = await adminRequest(deps.adminSocketPath, method, path, body);
+    const res = await adminRequest(deps.adminSocketPath, method, path, body, opts.timeoutMs);
     if (res.status < 200 || res.status >= 300) {
+      const message = (res.body as { message?: string } | undefined)?.message;
+      if (opts.readableErrors && message) {
+        deps.stderr(`error: ${message}`);
+        process.exitCode = res.status === 404 ? EXIT_CODES.notFound : res.status === 400 ? EXIT_CODES.usage : res.status === 409 ? EXIT_CODES.refused : EXIT_CODES.internalError;
+        return;
+      }
       deps.stderr(`error: admin socket returned ${res.status}: ${JSON.stringify(res.body)}`);
       process.exitCode = EXIT_CODES.internalError;
       return;
@@ -362,9 +373,96 @@ export function buildProgram(deps: CliDeps): Command {
     .command("show <serviceId>")
     .option("--json", "print the raw status document")
     .action(async (serviceId: string, opts: { json?: boolean }) => {
+      // The update lines are a bonus: an orchestrator without the updater (or a hiccup) mustn't break `service show`.
+      const updates = await adminRequest(deps.adminSocketPath, "GET", "/updates", undefined)
+        .then((r) => (r.status === 200 ? (r.body as UpdatesBody) : undefined))
+        .catch(() => undefined);
       await withAdminRequest(deps, "GET", `/services/${encodeURIComponent(serviceId)}`, undefined, (body) => {
-        deps.stdout(opts.json ? JSON.stringify(body, null, 2) : formatService(body as ServiceStatus));
+        const update = updates?.services.find((s) => s.serviceId === serviceId);
+        if (opts.json) {
+          deps.stdout(JSON.stringify(update ? { ...(body as object), updates: update } : body, null, 2));
+          return;
+        }
+        const lines = [formatService(body as ServiceStatus)];
+        if (update && updates) lines.push(...formatServiceUpdate(update, updates.timeZone));
+        deps.stdout(lines.join("\n"));
       });
+    });
+
+  program
+    .command("updates")
+    .description("Image updates: each service's update setting, last check, and whether a newer version is available")
+    .option("--json", "print the raw update status")
+    .action(async (opts: { json?: boolean }) => {
+      await withAdminRequest(deps, "GET", "/updates", undefined, (body) => {
+        deps.stdout(opts.json ? JSON.stringify(body, null, 2) : formatUpdates(body as UpdatesBody));
+      }, { readableErrors: true });
+    });
+
+  program
+    .command("update <target> [serviceId]")
+    .description(
+      "Install, check for, or undo image updates:\n" +
+        "  wanfwctl update <service>            install the newer image now (checks first)\n" +
+        "  wanfwctl update check [service]      ask the registry now (every service if none given)\n" +
+        "  wanfwctl update rollback <service>   go back to the previous image, and skip the current one",
+    )
+    .action(async (target: string, serviceId: string | undefined) => {
+      if (target === "check") {
+        await withAdminRequest(
+          deps,
+          "POST",
+          "/updates/check",
+          serviceId ? { serviceId } : {},
+          (body) => {
+            const services = (body as { services?: ServiceUpdateStatus[] }).services ?? [];
+            deps.stdout(formatUpdates({ generatedAt: new Date().toISOString(), timeZone: "local", services }));
+          },
+          { timeoutMs: UPDATE_TIMEOUT_MS, readableErrors: true },
+        );
+        return;
+      }
+      if (target === "rollback") {
+        if (!serviceId) {
+          deps.stderr("usage: wanfwctl update rollback <service>");
+          process.exitCode = EXIT_CODES.usage;
+          return;
+        }
+        await withAdminRequest(
+          deps,
+          "POST",
+          `/updates/${encodeURIComponent(serviceId)}/rollback`,
+          undefined,
+          (body) => {
+            deps.stdout(`Rolled back. ${(body as { detail: string }).detail}`);
+          },
+          { timeoutMs: UPDATE_TIMEOUT_MS, readableErrors: true },
+        );
+        return;
+      }
+      if (serviceId) {
+        deps.stderr(`usage: wanfwctl update <service> | update check [service] | update rollback <service>`);
+        process.exitCode = EXIT_CODES.usage;
+        return;
+      }
+      deps.stdout(`Checking ${target} for a newer image (downloading it may take a few minutes)...`);
+      await withAdminRequest(
+        deps,
+        "POST",
+        `/updates/${encodeURIComponent(target)}/apply`,
+        undefined,
+        (body) => {
+          const outcome = body as { result: string; detail: string; from?: string; to?: string };
+          if (outcome.result === "up-to-date") {
+            deps.stdout(`Already up to date: ${outcome.detail}.`);
+            return;
+          }
+          deps.stdout(`Updating ${target}: ${shortId(outcome.from)} -> ${shortId(outcome.to)}.`);
+          deps.stdout("The container is being recreated. If the new version restarts, exits or turns unhealthy in the next 10 minutes, it's rolled back automatically.");
+          deps.stdout(`Watch it with: wanfwctl service show ${target}`);
+        },
+        { timeoutMs: UPDATE_TIMEOUT_MS, readableErrors: true },
+      );
     });
 
   program
@@ -613,15 +711,30 @@ export function buildProgram(deps: CliDeps): Command {
 
   config
     .command("set <key> <value>")
-    .description("Set a config knob. Supported keys: strictApprovals=<powerful|all>, certs.mode=<per-service|wildcard>")
+    .description(
+      "Set a framework-wide setting. Keys: strictApprovals=<powerful|all>, certs.mode=<per-service|wildcard>,\n" +
+        "updates.mode=<off|notify|auto>, updates.check=<hourly|6h|daily|weekly>, updates.window=<HH:MM-HH:MM|none>\n" +
+        "(the updates.* keys are defaults for services that don't set their own)",
+    )
     .action(async (key: string, value: string) => {
-      const allowed: Record<string, string[]> = { strictApprovals: ["powerful", "all"], "certs.mode": ["per-service", "wildcard"] };
-      if (!allowed[key]) {
-        deps.stderr(`error: unknown config key '${key}' (supported: ${Object.keys(allowed).join(", ")})`);
+      const allowed: Record<string, string[]> = {
+        strictApprovals: ["powerful", "all"],
+        "certs.mode": ["per-service", "wildcard"],
+        "updates.mode": ["off", "notify", "auto"],
+        "updates.check": ["hourly", "6h", "daily", "weekly"],
+      };
+      const isWindow = key === "updates.window";
+      if (!allowed[key] && !isWindow) {
+        deps.stderr(`error: unknown config key '${key}' (supported: ${[...Object.keys(allowed), "updates.window"].join(", ")})`);
         process.exitCode = EXIT_CODES.usage;
         return;
       }
-      if (!allowed[key]!.includes(value)) {
+      if (isWindow && value !== "none" && !/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+        deps.stderr("error: updates.window must look like 03:00-05:00 (24-hour, host time zone), or 'none'");
+        process.exitCode = EXIT_CODES.usage;
+        return;
+      }
+      if (!isWindow && !allowed[key]!.includes(value)) {
         deps.stderr(`error: ${key} must be ${allowed[key]!.map((v) => `'${v}'`).join(" or ")}`);
         process.exitCode = EXIT_CODES.usage;
         return;
@@ -634,14 +747,27 @@ export function buildProgram(deps: CliDeps): Command {
         return;
       }
       const spec = framework.spec ?? {};
+      const nested = (section: string, field: string, fieldValue: string | undefined) => {
+        const current = { ...((spec[section] as Record<string, unknown> | undefined) ?? {}) };
+        if (fieldValue === undefined) delete current[field];
+        else current[field] = fieldValue;
+        return { ...framework, spec: { ...spec, [section]: current } };
+      };
       const updated =
         key === "certs.mode"
-          ? { ...framework, spec: { ...spec, certs: { ...((spec.certs as Record<string, unknown> | undefined) ?? {}), mode: value } } }
-          : { ...framework, spec: { ...spec, [key]: value } };
+          ? nested("certs", "mode", value)
+          : key.startsWith("updates.")
+            ? nested("updates", key.slice("updates.".length), isWindow && value === "none" ? undefined : value)
+            : { ...framework, spec: { ...spec, [key]: value } };
       await withAdminRequest(deps, "POST", "/framework", updated, () => {
         deps.stdout(`${key} set to '${value}'`);
         if (key === "certs.mode") {
           deps.stdout("New certificates are issued one at a time over the next minutes; existing ones keep serving each route until its replacement is ready.");
+        }
+        if (key === "updates.mode" && value === "auto") {
+          deps.stdout(
+            "Services that need host access (bind mounts, devices, ...) and don't set their own mode now show as waiting for approval: auto-updates are part of what you approve. They keep running as they are until you run `wanfwctl approve <service>`.",
+          );
         }
       });
     });

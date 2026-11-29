@@ -918,4 +918,135 @@ describe("wanfwctl-inner CLI", () => {
       expect(calls).toEqual(["reconcile"]);
     });
   });
+
+  describe("image updates", () => {
+    const now = Date.now();
+    const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
+    const snapshot = {
+      generatedAt: iso(0),
+      timeZone: "America/Chicago",
+      services: [
+        {
+          serviceId: "jellyfin",
+          ref: "linuxserver/jellyfin:latest",
+          policy: { mode: "auto", check: "daily", window: "03:00-05:00" },
+          summary: "waiting-for-window",
+          running: { imageId: "sha256:aaaaaaaaaaaa1111", digest: "linuxserver/jellyfin@sha256:d1", since: iso(86_400_000), source: "adopted" },
+          localOnly: false,
+          lastCheckedAt: iso(2 * 3600_000),
+          available: { digest: "sha256:d2", since: iso(2 * 3600_000), waitingForWindow: true },
+        },
+        {
+          serviceId: "kavita",
+          ref: "linuxserver/kavita",
+          policy: { mode: "notify", check: "daily" },
+          summary: "update-available",
+          localOnly: false,
+          lastCheckedAt: iso(3600_000),
+          available: { digest: "sha256:k2", since: iso(3600_000) },
+          lastResult: { kind: "rolled-back", at: iso(3 * 3600_000), detail: "the new version keeps restarting" },
+        },
+        { serviceId: "puppy", ref: "puppy-points:latest", policy: { mode: "off", check: "daily" }, summary: "off", localOnly: true },
+      ],
+    };
+
+    async function boot() {
+      const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+      const router = new JsonUdsRouter();
+      router.register("GET", "/updates", async () => ({ status: 200, body: snapshot }));
+      router.register("POST", "/updates/check", async ({ body }) => (calls.push({ method: "POST", path: "/updates/check", body }), { status: 200, body: { services: [snapshot.services[1]] } }));
+      router.register("POST", "/updates/:id/apply", async ({ params }) => {
+        calls.push({ method: "POST", path: `/updates/${params.id}/apply` });
+        if (params.id === "busy") return { status: 409, body: { error: "conflict", message: "busy is still being watched after its last update; try again in a few minutes" } };
+        if (params.id === "puppy") return { status: 200, body: { serviceId: "puppy", result: "up-to-date", detail: "puppy-points:latest is up to date" } };
+        return { status: 200, body: { serviceId: params.id, result: "applied", from: "sha256:aaaaaaaaaaaa1111", to: "sha256:bbbbbbbbbbbb2222", detail: "x" } };
+      });
+      router.register("POST", "/updates/:id/rollback", async ({ params }) => (calls.push({ method: "POST", path: `/updates/${params.id}/rollback` }), { status: 200, body: { serviceId: params.id, from: "b", to: "a", detail: "kavita: back to aaaa" } }));
+      router.register("GET", "/services/:id", async () => ({ status: 200, body: { serviceId: "jellyfin", phase: "live", container: { name: "wanfw_jellyfin", state: "running", restartCount: 0, image: "linuxserver/jellyfin@sha256:d1" } } }));
+      const dir = await mkdtemp(join(tmpdir(), "wanfw-cli-upd-"));
+      dirs.push(dir);
+      const socketPath = join(dir, "admin.sock");
+      servers.push(listenOnUnixSocket(router, socketPath));
+      await new Promise((r) => setTimeout(r, 30));
+      return { socketPath, calls };
+    }
+
+    it("updates: a table of every service's setting and state, with what to do next", async () => {
+      const { socketPath } = await boot();
+      const out = captureOutput();
+      expect(await runCli(["updates"], { adminSocketPath: socketPath, ...out })).toBe(EXIT_CODES.ok);
+      const text = out.lines.join("\n");
+      const lines = text.split("\n");
+      expect(lines[0]).toMatch(/^SERVICE\s+IMAGE\s+MODE\s+CHECK\s+CHECKED\s+STATUS$/);
+      expect(lines[1]).toMatch(/^jellyfin\s+linuxserver\/jellyfin:latest\s+auto 03:00-05:00\s+daily\s+2h ago\s+update waiting for 03:00-05:00$/);
+      expect(lines[2]).toMatch(/^kavita\s+linuxserver\/kavita\s+notify\s+daily\s+60m ago\s+update available \(60m ago\)$/);
+      expect(lines[3]).toMatch(/^puppy\s+puppy-points:latest\s+off\s+-\s+never\s+off$/);
+      expect(text).toContain("kavita: rolled back 3h ago: the new version keeps restarting");
+      expect(text).toContain("Install with: wanfwctl update kavita");
+      expect(text).toContain("Install windows are in America/Chicago time.");
+    });
+
+    it("update <service>: installs and says how it's watched; already up to date says so", async () => {
+      const { socketPath, calls } = await boot();
+      const out = captureOutput();
+      expect(await runCli(["update", "kavita"], { adminSocketPath: socketPath, ...out })).toBe(EXIT_CODES.ok);
+      expect(out.lines.join("\n")).toContain("Updating kavita: aaaaaaaaaaaa -> bbbbbbbbbbbb.");
+      expect(out.lines.join("\n")).toContain("rolled back automatically");
+      const up = captureOutput();
+      await runCli(["update", "puppy"], { adminSocketPath: socketPath, ...up });
+      expect(up.lines.join("\n")).toContain("Already up to date: puppy-points:latest is up to date.");
+      expect(calls.map((c) => c.path)).toEqual(["/updates/kavita/apply", "/updates/puppy/apply"]);
+    });
+
+    it("update: a refusal is shown in plain words with a non-zero exit", async () => {
+      const { socketPath } = await boot();
+      const out = captureOutput();
+      expect(await runCli(["update", "busy"], { adminSocketPath: socketPath, ...out })).toBe(EXIT_CODES.refused);
+      expect(out.errLines).toEqual(["error: busy is still being watched after its last update; try again in a few minutes"]);
+    });
+
+    it("update check [service] and update rollback <service>", async () => {
+      const { socketPath, calls } = await boot();
+      await runCli(["update", "check"], { adminSocketPath: socketPath, ...captureOutput() });
+      await runCli(["update", "check", "kavita"], { adminSocketPath: socketPath, ...captureOutput() });
+      const rb = captureOutput();
+      await runCli(["update", "rollback", "kavita"], { adminSocketPath: socketPath, ...rb });
+      expect(calls).toEqual([
+        { method: "POST", path: "/updates/check", body: {} },
+        { method: "POST", path: "/updates/check", body: { serviceId: "kavita" } },
+        { method: "POST", path: "/updates/kavita/rollback" },
+      ]);
+      expect(rb.lines.join("\n")).toContain("Rolled back. kavita: back to aaaa");
+      const bad = captureOutput();
+      expect(await runCli(["update", "rollback"], { adminSocketPath: socketPath, ...bad })).toBe(EXIT_CODES.usage);
+    });
+
+    it("service show: includes the service's update setting and state", async () => {
+      const { socketPath } = await boot();
+      const out = captureOutput();
+      await runCli(["service", "show", "jellyfin"], { adminSocketPath: socketPath, ...out });
+      const text = out.lines.join("\n");
+      expect(text).toMatch(/updates:\s+auto, checked daily \(installs 03:00-05:00 America\/Chicago\) -- update waiting for 03:00-05:00/);
+      expect(text).toMatch(/running:\s+aaaaaaaaaaaa since/);
+    });
+
+    it("config set updates.*: framework-wide defaults, merged into the framework doc", async () => {
+      const { socketPath, setCalls } = await bootFrameworkRouterWithDoc({
+        schemaVersion: 1,
+        kind: "Framework",
+        metadata: { id: "framework" },
+        spec: { domain: "example.tld", updates: { check: "weekly" } },
+      });
+      const out = captureOutput();
+      expect(await runCli(["config", "set", "updates.mode", "auto"], { adminSocketPath: socketPath, ...out })).toBe(EXIT_CODES.ok);
+      expect((setCalls()[0] as { spec: unknown }).spec).toEqual({ domain: "example.tld", updates: { check: "weekly", mode: "auto" } });
+      expect(out.lines.join("\n")).toContain("waiting for approval");
+      await runCli(["config", "set", "updates.window", "03:00-05:00"], { adminSocketPath: socketPath, ...captureOutput() });
+      expect((setCalls()[1] as { spec: { updates: unknown } }).spec.updates).toEqual({ check: "weekly", window: "03:00-05:00" });
+      const bad = captureOutput();
+      expect(await runCli(["config", "set", "updates.window", "3am"], { adminSocketPath: socketPath, ...bad })).toBe(EXIT_CODES.usage);
+      expect(await runCli(["config", "set", "updates.check", "monthly"], { adminSocketPath: socketPath, ...captureOutput() })).toBe(EXIT_CODES.usage);
+    });
+  });
 });
+
