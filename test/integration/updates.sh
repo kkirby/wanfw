@@ -83,6 +83,7 @@ docker rm -f wanfw-it-registry >/dev/null 2>&1 || true
 docker run -d --name wanfw-it-registry -p "127.0.0.1:$REGISTRY_PORT:5000" registry:2 >/dev/null
 docker pull -q busybox:latest >/dev/null
 wait_for 30 "the registry" sh -c "docker exec wanfw-it-registry wget -q -O- http://localhost:5000/v2/ >/dev/null 2>&1"
+echo "    (Docker $(docker version -f '{{.Server.Version}}'); image store: $(docker info -f '{{range .DriverStatus}}{{index . 0}}={{index . 1}} {{end}}'))"
 
 echo "==> Bringing up the compose stack (fast update job overlay)"
 "${COMPOSE[@]}" up -d $BUILD_FLAG
@@ -171,6 +172,8 @@ echo
 ./wanfwctl updates || true
 echo
 if [ "$FAILURES" -gt 0 ]; then
+  echo "==> The updater's log"
+  docker logs wanfw-orchestrator 2>&1 | grep -i "updates" | tail -40 || true
   echo "updates: $FAILURES assertion(s) failed"
   exit 1
 fi

@@ -7,7 +7,7 @@ import type { AuditLog } from "../audit-log.js";
 import type { ImageTarget, ImageTargetsHolder } from "../reconciler/execute-stage.js";
 import { readableDockerError } from "../reconciler/types.js";
 import { checkIntervalMs, isInWindow, localTimeZone, type UpdatePolicy } from "./policy.js";
-import { digestFor, digestHash, imageHasDigest, shortId } from "./image-ref.js";
+import { digestFor, digestHash, digestMayBeLocal, imageHasDigest, shortId } from "./image-ref.js";
 
 /** A newer image for a service's tag than the one it runs. */
 export interface UpdateCandidate {
@@ -44,6 +44,13 @@ export interface UpdateState {
   lastResult?: UpdateResult;
   /** Superseded images to remove once nothing uses them (`after`: not before this time). */
   removeImages?: Array<{ imageId: string; after: string }>;
+  /**
+   * The registry said it has no such image, for an image whose digest
+   * doesn't prove it came from one (Docker's containerd image store gives
+   * local builds a digest too): treated as built on this machine, so only
+   * local rebuilds are watched. A manual check asks the registry again.
+   */
+  notInRegistry?: { since: string; error: string };
 }
 
 export type UpdateSummary =
@@ -202,7 +209,7 @@ export class UpdateJob {
         const pin = this.pinFor(target);
         if (!pin) continue;
         await this.checkLocal(target, pin);
-        await this.checkRegistry(target, pin);
+        await this.checkRegistry(target, pin, { manual: true });
       }
       await this.writeStatus();
       const ids = new Set(targets.map((t) => t.serviceId));
@@ -226,7 +233,7 @@ export class UpdateJob {
       }
       if (source === "wanfwctl") {
         await this.checkLocal(target, pin, { ignoreSkipped: true });
-        await this.checkRegistry(target, pin, { ignoreSkipped: true });
+        await this.checkRegistry(target, pin, { ignoreSkipped: true, manual: true });
       }
       const outcome = await this.install(target, pin, source);
       await this.writeStatus();
@@ -265,7 +272,7 @@ export class UpdateJob {
               ...(currentPin.previous_image_id ? { previous: { imageId: currentPin.previous_image_id, digest: currentPin.previous_digest } } : {}),
             }
           : {}),
-        localOnly: Boolean(currentPin && !currentPin.digest),
+        localOnly: Boolean(currentPin && isLocalOnly(currentPin, state)),
         ...(state.lastCheckedAt ? { lastCheckedAt: state.lastCheckedAt } : {}),
         ...(state.nextCheckAt && target.policy.mode !== "off" ? { nextCheckAt: state.nextCheckAt } : {}),
         ...(state.checkError ? { checkError: state.checkError } : {}),
@@ -336,7 +343,7 @@ export class UpdateJob {
   private async checkLocal(target: ImageTarget, pin: ImagePinRow, opts: { ignoreSkipped?: boolean } = {}): Promise<void> {
     const state = this.state(target.serviceId);
     const tagged = await this.deps.docker.inspectImage(target.ref);
-    const isLocalBuild = !pin.digest;
+    const isLocalBuild = isLocalOnly(pin, state);
     if (isLocalBuild) {
       // Nothing to ask a registry: this local check is the whole check.
       state.lastCheckedAt = this.now().toISOString();
@@ -354,7 +361,9 @@ export class UpdateJob {
       return;
     }
     if (state.available?.imageId !== tagged.id) {
-      const digest = digestFor(tagged, target.ref);
+      const found = digestFor(tagged, target.ref);
+      // A rebuild of a locally built image is a local candidate even when Docker gives it a digest.
+      const digest = found && !(isLocalBuild && digestMayBeLocal(found, tagged.id)) ? found : null;
       state.available = {
         imageId: tagged.id,
         ...(digest ? { digest: digestHash(digest) } : { local: true }),
@@ -365,22 +374,42 @@ export class UpdateJob {
   }
 
   /** Does the registry serve a different image for the tag than the one the service runs? */
-  private async checkRegistry(target: ImageTarget, pin: ImagePinRow, opts: { ignoreSkipped?: boolean } = {}): Promise<void> {
+  private async checkRegistry(target: ImageTarget, pin: ImagePinRow, opts: { ignoreSkipped?: boolean; manual?: boolean } = {}): Promise<void> {
     if (!pin.digest) return; // built locally: checkLocal is the whole check
     const state = this.state(target.serviceId);
+    // A registry already said it doesn't have this one: only a manual check asks again.
+    if (isLocalOnly(pin, state) && !opts.manual) return;
     const nowMs = this.now().getTime();
     state.lastCheckedAt = new Date(nowMs).toISOString();
     let digest: string;
     try {
       digest = await this.deps.docker.registryDigest(target.ref);
     } catch (err) {
-      state.checkError = readableDockerError((err as Error).message);
+      const error = readableDockerError((err as Error).message);
+      if (digestMayBeLocal(pin.digest, pin.image_id) && registryHasNoSuchImage(error)) {
+        // Most likely built on this machine (containerd image store): not an error.
+        if (!state.notInRegistry) {
+          this.deps.log.info("no registry has this image; treating it as built on this machine and watching for rebuilds", {
+            component: "updates",
+            serviceId: target.serviceId,
+            ref: target.ref,
+            registry: error,
+          });
+        }
+        state.notInRegistry = { since: state.notInRegistry?.since ?? new Date(nowMs).toISOString(), error };
+        delete state.checkError;
+        state.nextCheckAt = new Date(nowMs + checkIntervalMs(target.policy.check)).toISOString();
+        this.setState(target.serviceId, state);
+        return;
+      }
+      state.checkError = error;
       state.nextCheckAt = new Date(nowMs + Math.min(checkIntervalMs(target.policy.check), CHECK_ERROR_RETRY_MS)).toISOString();
       this.setState(target.serviceId, state);
       this.deps.log.warn("image update check failed", { component: "updates", serviceId: target.serviceId, ref: target.ref, error: state.checkError });
       return;
     }
     delete state.checkError;
+    delete state.notInRegistry;
     state.nextCheckAt = new Date(nowMs + checkIntervalMs(target.policy.check) + Math.floor(this.random() * CHECK_JITTER_MS)).toISOString();
 
     const running = await this.deps.docker.inspectImage(pin.image_id);
@@ -675,6 +704,21 @@ export class UpdateJob {
       this.deps.log.warn("couldn't write updates status", { component: "updates", error: (err as Error).message });
     }
   }
+}
+
+/**
+ * Built on this machine: no registry digest at all, or a digest that
+ * doesn't prove a registry origin (containerd image store) for an image a
+ * registry already said it doesn't have.
+ */
+function isLocalOnly(pin: Pick<ImagePinRow, "digest" | "image_id">, state: UpdateState): boolean {
+  if (!pin.digest) return true;
+  return Boolean(state.notInRegistry) && digestMayBeLocal(pin.digest, pin.image_id);
+}
+
+/** What a registry answers for a repository it doesn't have (Docker Hub says "denied" rather than "not found"). */
+function registryHasNoSuchImage(error: string): boolean {
+  return /denied|unauthorized|authentication required|not found|manifest unknown|name unknown|does not exist/i.test(error);
 }
 
 function summarize(policy: UpdatePolicy, state: UpdateState, waitingForWindow: boolean): UpdateSummary {

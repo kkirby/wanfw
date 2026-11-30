@@ -97,6 +97,13 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
       const frameworkUpdates = (desiredState.framework.spec as { updates?: unknown }).updates;
       const previousTargets = deps.imageTargets?.targets ?? new Map<string, ImageTarget>();
       const targets = new Map<string, ImageTarget>();
+      // Which services exist goes to the update job *before* any new pin is
+      // written below: the job forgets the pins of services that aren't in
+      // this set, and it runs on its own timer, so it can run while this loop
+      // is still creating containers.
+      if (deps.imageTargets) {
+        deps.imageTargets.serviceIds = new Set([...desiredState.services.keys(), ...((ctx.unloadableServiceIds as Set<string> | undefined) ?? [])]);
+      }
       for (const [serviceId, rawSpec] of Object.entries(planGraph.servicePlans)) {
         // Fail closed: deploy only what VALIDATE classified. A service that
         // failed any earlier stage this run has no classification and is
@@ -169,7 +176,6 @@ export function buildExecuteStage(deps: ExecuteStageDeps): NamedStage {
 
       if (deps.imageTargets) {
         deps.imageTargets.targets = targets;
-        deps.imageTargets.serviceIds = new Set([...desiredState.services.keys(), ...((ctx.unloadableServiceIds as Set<string> | undefined) ?? [])]);
         deps.imageTargets.ready = true;
       }
 

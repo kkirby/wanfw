@@ -22,6 +22,17 @@ export function repoOf(ref: string): string {
   return familiar(colon === -1 ? withoutDigest : withoutDigest.slice(0, colon));
 }
 
+/**
+ * True when a `repo@sha256:...` digest doesn't prove the image came from a
+ * registry. On Docker's containerd image store an image's id is its
+ * manifest digest and every tagged image gets a matching digest, local
+ * builds included. On the classic store a registry digest (of the
+ * manifest) never equals the image id (of the config).
+ */
+export function digestMayBeLocal(digest: string, imageId: string): boolean {
+  return digestHash(digest) === imageId;
+}
+
 /** The `sha256:...` part of `repo@sha256:...` (or the input, if it's already bare). */
 export function digestHash(digestRef: string): string {
   const at = digestRef.indexOf("@");

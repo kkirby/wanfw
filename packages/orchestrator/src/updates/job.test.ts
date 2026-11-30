@@ -341,6 +341,82 @@ describe("image update job", () => {
     expect(h.store.getUpdateState("web")).toBeUndefined();
   });
 
+  it("a pass that runs while a reconcile is deploying a new service keeps that service's pin", async () => {
+    const h = await harness();
+    await deployed(h, "web", "nginx:1");
+    h.docker.buildLocal("puppy-points:latest", "v1");
+    // The updater runs on its own timer, so a pass can land mid-reconcile:
+    // here, right after the new service's pin is written.
+    const create = h.docker.createContainer.bind(h.docker);
+    h.docker.createContainer = async (options) => {
+      if (options.name === "wanfw_puppy") await h.job.kick();
+      return create(options);
+    };
+    await deployed(h, "puppy", "puppy-points:latest");
+    expect(h.store.getImagePin("puppy")).toBeDefined();
+    const v1 = h.docker.containers.get("wanfw_puppy")!.imageId;
+
+    h.docker.buildLocal("puppy-points:latest", "v2");
+    await h.reconcile();
+    expect(h.docker.containers.get("wanfw_puppy")!.imageId).toBe(v1); // a rebuild doesn't leak in
+  });
+
+  describe("Docker's containerd image store (local builds have digests too)", () => {
+    it("a local build is treated as one once the registry says it doesn't have it, and a rebuild waits for you", async () => {
+      const h = await harness();
+      h.docker.imageStore = "containerd";
+      const v1 = h.docker.buildLocal("puppy-points:latest", "v1");
+      await deployed(h, "puppy", "puppy-points:latest");
+      await pass(h);
+      expect(summary(h, "puppy")).toMatchObject({ summary: "up-to-date", localOnly: true });
+      expect(summary(h, "puppy").checkError).toBeUndefined();
+      expect(h.docker.registryCalls).toEqual(["puppy-points:latest"]);
+
+      const v2 = h.docker.buildLocal("puppy-points:latest", "v2");
+      h.advance(MINUTE);
+      await pass(h);
+      await h.reconcile();
+      expect(h.docker.containers.get("wanfw_puppy")!.imageId).toBe(v1);
+      expect(summary(h, "puppy")).toMatchObject({ summary: "update-available", available: { imageId: v2, local: true } });
+
+      h.advance(30 * DAY);
+      await pass(h);
+      expect(h.docker.registryCalls).toHaveLength(1); // not asked again on its own
+    });
+
+    it("an image from a registry is still checked and updated", async () => {
+      const h = await harness();
+      h.docker.imageStore = "containerd";
+      const v1 = h.docker.publish("linuxserver/jellyfin:latest", "v1");
+      await deployed(h, "jellyfin", "linuxserver/jellyfin:latest");
+      await pass(h);
+      expect(summary(h, "jellyfin")).toMatchObject({ summary: "up-to-date", localOnly: false });
+      expect(h.docker.containers.get("wanfw_jellyfin")!.imageId).toBe(v1.id);
+
+      const v2 = h.docker.publish("linuxserver/jellyfin:latest", "v2");
+      h.advance(DAY);
+      await pass(h);
+      expect(summary(h, "jellyfin")).toMatchObject({ summary: "update-available", available: { digest: v2.digest } });
+      await h.job.apply("jellyfin", "wanfwctl");
+      await h.reconcile();
+      expect(h.docker.containers.get("wanfw_jellyfin")!.imageId).toBe(v2.id);
+    });
+
+    it("a manual check asks the registry again, so an image pushed later is checked from then on", async () => {
+      const h = await harness();
+      h.docker.imageStore = "containerd";
+      const v1 = h.docker.buildLocal("localhost:5000/app:latest", "v1");
+      await deployed(h, "app", "localhost:5000/app:latest");
+      await pass(h);
+      expect(summary(h, "app").localOnly).toBe(true);
+
+      h.docker.registry.set("localhost:5000/app:latest", { id: v1, digest: v1 }); // docker push
+      const [status] = await h.job.check("app");
+      expect(status).toMatchObject({ summary: "up-to-date", localOnly: false });
+      expect(h.docker.registryCalls).toHaveLength(2);
+    });
+  });
+
   it("writes updates.json for the web UI", async () => {
     const h = await harness();
     await deployed(h, "web", "nginx:1");

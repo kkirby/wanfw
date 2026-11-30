@@ -38,6 +38,10 @@ interface FakeContainerDetail {
  *   and moves the tag (the old image keeps its id but loses the name);
  *   images in use can't be removed.
  *
+ * `imageStore = "containerd"` models Docker's containerd image store: an
+ * image's id is its manifest digest, and every tagged image -- local builds
+ * included -- has a matching `repo@sha256:...` digest.
+ *
  * Unknown images are lenient by default: creating or pulling one that was
  * never published makes up a stable image for it (as if the registry had
  * it), so tests that don't care about images needn't set any up.
@@ -68,6 +72,8 @@ export class FakeDockerClient implements DockerClient {
   pullError?: string;
   /** When false, pulling or creating from an image the registry doesn't have fails like Docker does. */
   lenientImages = true;
+  /** Which of Docker's image stores to behave like (see the class comment). */
+  imageStore: "classic" | "containerd" = "classic";
   private nextId = 1;
   private nextBridgeSubnet = 18;
   private bridgeSubnets = new Map<string, string>();
@@ -268,7 +274,8 @@ export class FakeDockerClient implements DockerClient {
     let served = this.registry.get(tag);
     if (!served) {
       if (!this.lenientImages) throw new Error(`pull access denied for ${repoOf(tag)}, repository does not exist or may require 'docker login'`);
-      served = { id: fakeId(`image:${tag}`), digest: fakeId(`digest:${tag}`) };
+      const digest = fakeId(`digest:${tag}`);
+      served = { id: this.imageStore === "containerd" ? digest : fakeId(`image:${tag}`), digest };
       this.registry.set(tag, served);
     }
     this.moveTag(tag);
@@ -301,7 +308,8 @@ export class FakeDockerClient implements DockerClient {
   /** Makes the simulated registry serve a new image under `ref`'s tag (what `docker push` would do). Returns its id and digest. */
   publish(ref: string, version: string): { id: string; digest: string } {
     const tag = normalizeTag(ref);
-    const entry = { id: fakeId(`image:${tag}:${version}`), digest: fakeId(`digest:${tag}:${version}`) };
+    const digest = fakeId(`digest:${tag}:${version}`);
+    const entry = { id: this.imageStore === "containerd" ? digest : fakeId(`image:${tag}:${version}`), digest };
     this.registry.set(tag, entry);
     return entry;
   }
@@ -311,7 +319,7 @@ export class FakeDockerClient implements DockerClient {
     const tag = normalizeTag(ref);
     const id = fakeId(`local:${tag}:${version}`);
     this.moveTag(tag);
-    this.storeImage({ id, repoTags: [tag], repoDigests: [] });
+    this.storeImage({ id, repoTags: [tag], repoDigests: this.imageStore === "containerd" ? [`${repoOf(tag)}@${id}`] : [] });
     return id;
   }
 

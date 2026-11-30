@@ -225,7 +225,7 @@ wanfwctl config set updates.window 03:00-05:00   # or: none
 - Once per check interval, wanfw asks the image's registry which version its tag points at now. Docker makes the request, and nothing is downloaded.
 - Checks run one service at a time, spread over a few minutes.
 - A failed check is shown and retried within the hour.
-- Images you build on this machine have no registry to ask, so wanfw watches them for rebuilds every minute instead. With `auto`, rebuilding the image is all it takes to update the service.
+- Images you build on this machine have no registry to ask, so wanfw watches them for rebuilds every minute instead. With `auto`, rebuilding the image is all it takes to update the service. (On Docker's containerd image store, wanfw recognizes a local build when its first check finds that no registry has it.)
 
 **How installing works.**
 1. wanfw downloads the new image.

@@ -108,6 +108,7 @@ It shouldn't: the address and MAC are pinned. `wanfwctl status` shows "(pinned)"
 
 - **"toomanyrequests"**: Docker Hub's anonymous rate limit. Checks run one at a time, so this usually means something else on the host pulls a lot. Check less often (`wanfwctl config set updates.check 6h`), or log the host's Docker into Docker Hub.
 - **"denied" / "not found"**: the image is private or was renamed. wanfw has no registry credentials, so private images can't be checked. Set that service's updates to `off`.
+  On Docker's containerd image store (the default on new Docker 29 installs) this doesn't show as an error: wanfw can't tell a private image from one built on the host, so it treats it as built on the host and only watches for rebuilds and pulls. `wanfwctl update check <service>` asks the registry again.
 - **The host has no internet access**: checks go through Docker on the host, so the host needs to reach the registry.
 
 ## I switched a service to auto and now it's waiting for approval
