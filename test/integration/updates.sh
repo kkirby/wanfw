@@ -26,7 +26,7 @@ cleanup() {
   ./wanfwctl uninstall --yes >/dev/null 2>&1 || docker rm -f wanfw-proxy wanfw_app wanfw_local wanfw_pinned >/dev/null 2>&1 || true
   "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
   docker rm -f wanfw-it-registry >/dev/null 2>&1 || true
-  docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | awk '/wanfw-it/ {print $2}' | sort -u | xargs -r docker rmi -f >/dev/null 2>&1 || true
+  docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | awk '/wanfw-it|wanfw-pin/ {print $2}' | sort -u | xargs -r docker rmi -f >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -167,6 +167,7 @@ sleep 12
 [ "$(running_image pinned)" = "$P1" ] && pass "still on p1 after a rebuild and a reconcile" || fail "the rebuild leaked in: $(running_image pinned)"
 SUMMARY="$(update_field pinned 's => s.summary')"
 [ "$SUMMARY" = "update-available" ] && pass "and the rebuild is offered as an update" || fail "summary '$SUMMARY'"
+[ "$(image_id wanfw-pin/pinned:current)" = "$P1" ] && pass "wanfw keeps its own name on the image the service runs (wanfw-pin/pinned:current)" || fail "wanfw-pin/pinned:current is '$(image_id wanfw-pin/pinned:current)'"
 
 echo
 ./wanfwctl updates || true

@@ -8,6 +8,7 @@ import type { ImageTarget, ImageTargetsHolder } from "../reconciler/execute-stag
 import { readableDockerError } from "../reconciler/types.js";
 import { checkIntervalMs, isInWindow, localTimeZone, type UpdatePolicy } from "./policy.js";
 import { digestFor, digestHash, digestMayBeLocal, imageHasDigest, shortId } from "./image-ref.js";
+import { dropPinName, savePin } from "./pins.js";
 
 /** A newer image for a service's tag than the one it runs. */
 export interface UpdateCandidate {
@@ -290,7 +291,7 @@ export class UpdateJob {
 
   private async tick(): Promise<void> {
     if (!this.deps.targets.ready) return;
-    this.forgetRemovedServices();
+    await this.forgetRemovedServices();
     const targets = this.sortedTargets();
 
     for (const target of targets) {
@@ -461,7 +462,7 @@ export class UpdateJob {
     }
 
     const at = this.now();
-    this.deps.store.setImagePin({
+    await savePin(this.deps.store, this.deps.docker, {
       service_id: target.serviceId,
       ref: target.ref,
       image_id: image.id,
@@ -573,7 +574,7 @@ export class UpdateJob {
       throw new UpdateError(message, "failed");
     }
     const at = this.now();
-    this.deps.store.setImagePin({
+    await savePin(this.deps.store, this.deps.docker, {
       service_id: target.serviceId,
       ref: target.ref,
       image_id: pin.previous_image_id,
@@ -633,6 +634,9 @@ export class UpdateJob {
         }
         const inUse = pins.some((p) => p.image_id === entry.imageId || (p.service_id !== serviceId && p.previous_image_id === entry.imageId));
         if (inUse) continue; // a service runs it again (e.g. rolled back to): forget it
+        // Its rollback name goes first; the service no longer goes back to it.
+        const ownPin = pins.find((p) => p.service_id === serviceId);
+        if (ownPin?.previous_image_id === entry.imageId) await dropPinName(this.deps.docker, serviceId, "previous");
         const image = await this.deps.docker.inspectImage(entry.imageId);
         if (!image || image.repoTags.length > 0) continue;
         try {
@@ -648,10 +652,13 @@ export class UpdateJob {
     }
   }
 
-  private forgetRemovedServices(): void {
+  private async forgetRemovedServices(): Promise<void> {
     const present = this.deps.targets.serviceIds;
     for (const pin of this.deps.store.listImagePins()) {
-      if (!present.has(pin.service_id)) this.deps.store.deleteImagePin(pin.service_id);
+      if (present.has(pin.service_id)) continue;
+      this.deps.store.deleteImagePin(pin.service_id);
+      await dropPinName(this.deps.docker, pin.service_id, "current");
+      await dropPinName(this.deps.docker, pin.service_id, "previous");
     }
     for (const serviceId of this.deps.store.listUpdateStateIds()) {
       if (!present.has(serviceId)) this.deps.store.deleteUpdateState(serviceId);

@@ -196,6 +196,10 @@ export interface DockerClient {
   registryDigest(ref: string): Promise<string>;
   /** Removes an image by id. Never forced: Docker refuses if a container still uses it or several names point at it. */
   removeImage(id: string): Promise<void>;
+  /** `docker tag <id> repo:tag` (moves the tag if another image had it). */
+  tagImage(id: string, repo: string, tag: string): Promise<void>;
+  /** `docker rmi repo:tag`: drops the name; the image goes too if that was its last name and nothing uses it. Never forced. */
+  untagImage(ref: string): Promise<void>;
 
   /**
    * `net.probeNetwork` (T5.2, ADR-1): attempts to actually create a
@@ -540,6 +544,14 @@ export function buildRealDockerClient(socketPath?: string): DockerClient {
 
     async removeImage(id) {
       await docker.getImage(id).remove({ force: false });
+    },
+
+    async tagImage(id, repo, tag) {
+      await docker.getImage(id).tag({ repo, tag });
+    },
+
+    async untagImage(ref) {
+      await docker.getImage(ref).remove({ force: false });
     },
 
     async probeMacvlan(parent) {

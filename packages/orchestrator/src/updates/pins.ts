@@ -13,6 +13,49 @@ export function resolvedFromPin(pin: Pick<ImagePinRow, "image_id" | "digest">): 
   return { createRef: pin.digest ?? pin.image_id, id: pin.image_id };
 }
 
+/** wanfw's own names for each service's images, so they stay findable whatever happens to the service's tag. */
+export const PIN_REPO = "wanfw-pin";
+export function pinTagRef(serviceId: string, which: "current" | "previous" | "pinning"): string {
+  return `${PIN_REPO}/${serviceId}:${which}`;
+}
+
+/**
+ * Saves a service's pin and names its images `wanfw-pin/<service>:current`
+ * (and `:previous`, the rollback target). Without a name of its own, a
+ * pinned image disappears on Docker's containerd image store as soon as a
+ * rebuild or pull takes its tag -- even while the service runs it -- and
+ * the next reconcile would fall back to whatever the tag points at.
+ */
+export async function savePin(store: StateStore, docker: DockerClient, pin: ImagePinRow): Promise<void> {
+  store.setImagePin(pin);
+  // An image whose last name moves elsewhere is gone on the containerd store, so
+  // no image may be left nameless in between: on an update the old image takes
+  // `:previous` before giving up `:current`, and on a rollback (the two swap) a
+  // short-lived `:pinning` name holds the new current image meanwhile.
+  await nameImage(docker, pin.image_id, pin.service_id, "pinning");
+  if (pin.previous_image_id) await nameImage(docker, pin.previous_image_id, pin.service_id, "previous");
+  await nameImage(docker, pin.image_id, pin.service_id, "current");
+  await dropPinName(docker, pin.service_id, "pinning");
+  if (!pin.previous_image_id) await dropPinName(docker, pin.service_id, "previous");
+}
+
+/** Drops one of wanfw's names for a service's image (the image itself goes too if nothing else names or uses it). */
+export async function dropPinName(docker: DockerClient, serviceId: string, which: "current" | "previous" | "pinning"): Promise<void> {
+  try {
+    await docker.untagImage(pinTagRef(serviceId, which));
+  } catch {
+    // not there, or still in use under its last name: either way nothing to do
+  }
+}
+
+async function nameImage(docker: DockerClient, imageId: string, serviceId: string, which: "current" | "previous" | "pinning"): Promise<void> {
+  try {
+    await docker.tagImage(imageId, `${PIN_REPO}/${serviceId}`, which);
+  } catch {
+    // The image is already gone (e.g. a previous image that was cleaned up): a rollback re-downloads it if it can.
+  }
+}
+
 export interface ResolveImageDeps {
   store: StateStore;
   docker: DockerClient;
@@ -47,7 +90,11 @@ export async function resolveServiceImage(
   const pin = deps.store.getImagePin(serviceId);
 
   if (pin && pin.ref === ref) {
-    if (await deps.docker.inspectImage(pin.image_id)) return { image: resolvedFromPin(pin), pin };
+    if (await deps.docker.inspectImage(pin.image_id)) {
+      // Pins saved before wanfw named its images get their names here, once.
+      if (!(await deps.docker.inspectImage(pinTagRef(serviceId, "current")))) await savePin(deps.store, deps.docker, pin);
+      return { image: resolvedFromPin(pin), pin };
+    }
     // The pinned image was removed outside wanfw (e.g. `docker image prune -a`).
     // A registry image can be fetched again by its digest.
     if (pin.digest) {
@@ -75,7 +122,7 @@ export async function resolveServiceImage(
           previous_image_id: null,
           previous_digest: null,
         };
-        deps.store.setImagePin(adopted);
+        await savePin(deps.store, deps.docker, adopted);
         return { image: resolvedFromPin(adopted), pin: adopted, pinned: "adopted" };
       }
     }
@@ -97,6 +144,6 @@ export async function resolveServiceImage(
     previous_image_id: null,
     previous_digest: null,
   };
-  deps.store.setImagePin(resolved);
+  await savePin(deps.store, deps.docker, resolved);
   return { image: resolvedFromPin(resolved), pin: resolved, pinned: "resolved" };
 }

@@ -402,6 +402,45 @@ describe("image update job", () => {
       expect(h.docker.containers.get("wanfw_jellyfin")!.imageId).toBe(v2.id);
     });
 
+    it("a broken rebuild installed automatically can still be rolled back (the old build keeps wanfw's name)", async () => {
+      const h = await harness();
+      h.docker.imageStore = "containerd";
+      const v1 = h.docker.buildLocal("puppy-points:latest", "v1");
+      await deployed(h, "puppy", "puppy-points:latest", { mode: "auto" });
+      await pass(h);
+      const v2 = h.docker.buildLocal("puppy-points:latest", "v2");
+      h.advance(MINUTE);
+      await pass(h);
+      expect(h.docker.containers.get("wanfw_puppy")!.imageId).toBe(v2);
+      expect((await h.docker.inspectImage("wanfw-pin/puppy:previous"))?.id).toBe(v1);
+
+      await h.job.rollback("puppy");
+      await h.reconcile();
+      expect(h.docker.containers.get("wanfw_puppy")!.imageId).toBe(v1);
+      expect((await h.docker.inspectImage("wanfw-pin/puppy:current"))?.id).toBe(v1);
+    });
+
+    it("wanfw's names go away with the service, and with an old previous image", async () => {
+      const h = await harness();
+      h.docker.imageStore = "containerd";
+      const v1 = h.docker.publish("nginx:latest", "v1");
+      await deployed(h, "web", "nginx:latest", { mode: "auto" });
+      h.docker.publish("nginx:latest", "v2");
+      await h.job.apply("web", "wanfwctl");
+      await h.reconcile();
+      h.advance(11 * MINUTE);
+      await pass(h);
+      expect((await h.docker.inspectImage("wanfw-pin/web:previous"))?.id).toBe(v1.id);
+      h.advance(8 * DAY);
+      await pass(h);
+      expect(await h.docker.inspectImage(v1.id)).toBeUndefined();
+
+      h.services.delete("web");
+      await h.reconcile();
+      await pass(h);
+      expect(await h.docker.inspectImage("wanfw-pin/web:current")).toBeUndefined();
+    });
+
     it("a manual check asks the registry again, so an image pushed later is checked from then on", async () => {
       const h = await harness();
       h.docker.imageStore = "containerd";

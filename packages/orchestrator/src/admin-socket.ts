@@ -1,4 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
+import { dropPinName } from "./updates/pins.js";
 import { UpdateError, type UpdateJob } from "./updates/job.js";
 import { join } from "node:path";
 import { JsonUdsRouter } from "./uds-server.js";
@@ -344,6 +345,10 @@ export function buildAdminSocketRouter(deps: AdminSocketDeps): JsonUdsRouter {
       for (const c of containers) await deps.docker.removeContainer(c.id);
       for (const n of networks) await deps.docker.removeNetwork(n.id);
       for (const v of volumes) await deps.docker.removeVolume(v.name);
+      // wanfw's own names for service images (the images themselves stay, as they always have).
+      for (const pin of store.listImagePins()) {
+        for (const which of ["current", "previous", "pinning"] as const) await dropPinName(deps.docker, pin.service_id, which);
+      }
       auditLog.append({
         type: "framework.uninstall",
         details: {

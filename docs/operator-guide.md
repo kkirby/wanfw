@@ -203,7 +203,7 @@ wanfwctl config set strictApprovals all       # require approval for every servi
 
 ## 8. Keeping images up to date
 
-Each service runs one exact image: the one its tag pointed at when it was deployed or last updated. It only changes version when wanfw updates it. Running `docker pull` or rebuilding an image doesn't change what a running service uses.
+Each service runs one exact image: the one its tag pointed at when it was deployed or last updated. It only changes version when wanfw updates it. Running `docker pull` or rebuilding an image doesn't change what a running service uses. To keep each service's image (and the one before it, for rollback) from being cleaned up, wanfw names them `wanfw-pin/<service>:current` and `wanfw-pin/<service>:previous`; you'll see these in `docker images`.
 
 Each service has an update setting (Settings tab → **Image updates**):
 

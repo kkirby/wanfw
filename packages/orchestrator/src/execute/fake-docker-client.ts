@@ -39,8 +39,10 @@ interface FakeContainerDetail {
  *   images in use can't be removed.
  *
  * `imageStore = "containerd"` models Docker's containerd image store: an
- * image's id is its manifest digest, and every tagged image -- local builds
- * included -- has a matching `repo@sha256:...` digest.
+ * image's id is its manifest digest, every tagged image -- local builds
+ * included -- has a matching `repo@sha256:...` digest, and an image whose
+ * last name moves to another image (a rebuild, a pull) is gone: it can't
+ * be found by id any more, even while a container still runs it.
  *
  * Unknown images are lenient by default: creating or pulling one that was
  * never published makes up a stable image for it (as if the registry had
@@ -295,6 +297,27 @@ export class FakeDockerClient implements DockerClient {
     return served.digest;
   }
 
+  async tagImage(id: string, repo: string, tag: string): Promise<void> {
+    const image = this.images.get(id);
+    if (!image) throw new Error(`No such image: ${id}`);
+    const name = `${repo}:${tag}`;
+    this.moveTag(name);
+    image.repoTags = [...new Set([...image.repoTags, name])];
+  }
+
+  async untagImage(ref: string): Promise<void> {
+    const name = normalizeTag(ref);
+    const image = [...this.images.values()].find((i) => i.repoTags.includes(name));
+    if (!image) throw new Error(`No such image: ${ref}`);
+    if (image.repoTags.length === 1) {
+      const user = [...this.containers.values()].find((c) => c.imageId === image.id);
+      if (user) throw new Error(`conflict: unable to remove repository reference "${ref}" (must force) - container ${user.id} is using its referenced image`);
+      this.images.delete(image.id);
+      return;
+    }
+    image.repoTags = image.repoTags.filter((t) => t !== name);
+  }
+
   async removeImage(id: string): Promise<void> {
     const image = this.images.get(id);
     if (!image) throw new Error(`No such image: ${id}`);
@@ -324,7 +347,11 @@ export class FakeDockerClient implements DockerClient {
   }
 
   private moveTag(tag: string): void {
-    for (const image of this.images.values()) image.repoTags = image.repoTags.filter((t) => t !== tag);
+    for (const image of [...this.images.values()]) {
+      if (!image.repoTags.includes(tag)) continue;
+      image.repoTags = image.repoTags.filter((t) => t !== tag);
+      if (this.imageStore === "containerd" && image.repoTags.length === 0) this.images.delete(image.id);
+    }
   }
 
   private storeImage(image: ImageInfo): void {
